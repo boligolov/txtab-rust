@@ -45,6 +45,8 @@ struct Rules {
     identity: Identity,
     comments: Comments,
     length: Length,
+    /// Kind of type → the SQL types a check can compare.
+    own_types: Map<String>,
     schemas: Option<Schemas>,
     #[serde(default)]
     after_table: String,
@@ -595,10 +597,16 @@ fn check(t: &Tab, c: &Col, db: &str, sql: &str, needed: bool, rules: &Rules, not
     let changes = |f: &&Fk| {
         f.columns.contains(&c.name) && Event::ALL.iter().any(|e| f.known(*e, k) && not_on(&format!("{} {}", e.says().replace(' ', "-"), dashed(f.act(*e)))))
     };
-    let why = if c.sql_types.get(db).is_some_and(|t| !t.is_empty()) {
-        "the type is from sql-type"
-    } else if c.typ.array {
+    let kind = match c.typ.name() {
+        "byte" | "short" | "int" | "long" | "decimal" | "double" => "number",
+        "string" => "text",
+        other => other,
+    };
+    let unknown = |own: &String| !own.is_empty() && !matches_whole(rules.own_types.get(kind), &own.to_lowercase());
+    let why = if c.typ.array {
         "the column is an array"
+    } else if c.sql_types.get(db).is_some_and(unknown) {
+        "the type is from sql-type"
     } else if c.identity && not_on("identity") {
         "the database numbers the column"
     } else if t.foreign_keys.iter().any(|f| changes(&f)) {
@@ -1140,7 +1148,8 @@ fn make(doc: &Doc, dialect: &str, schemas: bool) -> Result<Script> {
             && made_schemas.insert(s.clone())
         {
             if let Some(sql) = &rule.create {
-                out.before.push(fill(sql, &[("schema", &rules.quote(s)?), ("schema_text", &rules.text(s))]));
+                let name = rules.quote(s)?;
+                out.before.push(fill(sql, &[("schema", &name), ("schema_text", &rules.text(s)), ("schema_name_text", &rules.text(&name))]));
             }
             out.notes.extend(rule.note.iter().map(|n| format!("{s}: {n}")));
         }

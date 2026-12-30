@@ -356,7 +356,7 @@ fn names_actions_and_checks_come_back() {
     let d = Dir::new();
     d.sql(
         "a.db",
-        "create table \"Order Items\" (\"Item No\" integer primary key, n integer check (n between 1 and 5), s varchar(9) check (length(s) >= 2 and s in ('ab', 'abc')),
+        "create table \"Order Items\" (\"Item No\" integer primary key, n int check (n between 1 and 5), s varchar(9) check (length(s) >= 2 and s in ('ab', 'abc')),
            up integer references \"Order Items\" on delete set null on update cascade, day date check (day >= '2026-01-01'), odd int check (odd % 2 = 1));
          insert into \"Order Items\" values (1, 5, 'ab', null, 'later', 3), (2, 1, null, 1, null, 1);",
     );

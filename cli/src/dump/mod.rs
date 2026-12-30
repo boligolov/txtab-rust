@@ -70,7 +70,7 @@ impl Source {
         Some(one_line(s)).filter(|s| !s.is_empty())
     }
 
-    /// The value of `sql-name=`.
+    /// The value of `sql-name=` or `schema=`.
     fn name(&self, name: &str) -> Option<String> {
         let fits = !name.contains(['\r', '\n']);
         self.no("name with a line break", usize::from(!fits));
@@ -244,12 +244,8 @@ pub fn dump<'s>(source: &'s Source, only: &[String], schemas: &[String], data: b
             keys.set("sql-name", own);
         }
         // public is where a connection points when nothing else is said
-        if let Some(s) = schema.filter(|s| *s != "public") {
-            if identifier(s, &mut HashSet::new()) == s {
-                keys.set("schema", s);
-            } else {
-                source.no(format!("schema {s:?}, which is no identifier"), 1);
-            }
+        if let Some(s) = schema.filter(|s| *s != "public").and_then(|s| source.name(s)) {
+            keys.set("schema", s);
         }
         if !t.primary_key.is_empty() {
             keys.set("primary-key", names.list(n, &t.primary_key));
