@@ -238,7 +238,7 @@ impl Catalogue for MySql {
                 c.expr = Some(format!("cast({q}+0 as char)"));
             } else if SHAPE.is_match(&i.typ) {
                 c.expr = Some(format!("st_astext({q})"));
-                c.attrs.remove("sql-type");
+                c.attrs.remove(&format!("sql-type-{}", self.dialect));
                 s.no("type of a geometry, kept as its text", 1);
             } else {
                 c.expr = match c.base() {

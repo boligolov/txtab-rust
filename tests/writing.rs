@@ -38,6 +38,12 @@ fn sql() {
                 return Err(format!("{db}: reported {:?}", s.notes));
             }
         }
+        for (db, want) in e.get("before").and_then(Value::as_object).into_iter().flatten() {
+            let got = ddl::script(&doc, db).map_err(|e| e.to_string())?.before;
+            if got != strings(want) {
+                return Err(format!("{db}: {got:?}"));
+            }
+        }
         for (db, want) in e.get("extract").and_then(Value::as_object).into_iter().flatten() {
             for k in ["sql-pre-data", "sql-post-data", "sql-dql"] {
                 let got = ddl::sql_for(&doc, db, Some(k)).map_err(|e| e.to_string())?;

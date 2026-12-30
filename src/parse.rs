@@ -460,7 +460,7 @@ impl Reading<'_> {
                 self.warn("key-misplaced", line, k);
                 continue;
             }
-            let Some(d) = spec.keys.get(k) else {
+            let Some(d) = CORE.key(kind, k) else {
                 if !known(self.extensions, kind, k) {
                     self.warn(spec.unknown_key.as_deref().unwrap_or("key-unknown"), line, k);
                 }
@@ -623,9 +623,9 @@ impl Reading<'_> {
         if let Some(k) = attrs.keys().find(|k| written(k) && keys.get(*k).is_some_and(|d| d.excludes.iter().any(|x| written(x)))) {
             return fail("value-invalid", line, format!("{k} with another default"));
         }
-        for x in attrs.all("sql-type") {
-            if !is_dialect(x.split(' ').next().unwrap_or_default()) {
-                self.warn("sql-dialect-unknown", line, x);
+        for k in attrs.keys() {
+            if CORE.dialect_of_type(k).is_some_and(|d| !is_known_dialect(d)) {
+                self.warn("sql-dialect-unknown", line, k);
             }
         }
         let c = Column { index: attrs.get("index").filter(|_| !header).map(uint), attrs, line, ..Column::default() };
@@ -651,7 +651,7 @@ impl Reading<'_> {
         let payload = payload.trim_matches(' ');
         let (dialect, statement) = payload.split_once(' ').unwrap_or((payload, ""));
         let statement = statement.trim_matches(' ');
-        if statement.is_empty() || !regex(&CORE.sql.dialect_pattern).is_match(dialect) {
+        if statement.is_empty() || !CORE.is_dialect(dialect) {
             self.warn("sql-malformed", line, "");
             return Ok(());
         }
@@ -673,7 +673,7 @@ impl Reading<'_> {
         } else {
             SqlSource::Statement(statement.to_owned())
         };
-        if !is_dialect(dialect) {
+        if !is_known_dialect(dialect) {
             self.warn("sql-dialect-unknown", line, dialect);
         }
         self.doc.sql.push(Sql { table, keyword: kw.to_owned(), dialect: dialect.to_owned(), source, line });
@@ -923,7 +923,7 @@ impl Reading<'_> {
     }
 }
 
-fn is_dialect(name: &str) -> bool {
+fn is_known_dialect(name: &str) -> bool {
     CORE.sql.dialects.contains_key(name.split('-').next().unwrap_or_default())
 }
 

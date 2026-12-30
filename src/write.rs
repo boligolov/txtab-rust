@@ -17,7 +17,7 @@ use crate::archive;
 use crate::attrs::Attrs;
 use crate::model::Record;
 use crate::types::Type;
-use crate::vocab::CORE;
+use crate::vocab::{CORE, SQL_TYPE};
 
 /// Why a file was not written.
 #[derive(Debug)]
@@ -226,7 +226,7 @@ const ORDER: [&str; 16] = [
     "default",
     "default-by",
     "identity",
-    "sql-type",
+    SQL_TYPE,
     "unit",
     "description",
 ];
@@ -264,9 +264,11 @@ pub fn write(out: &mut dyn Write, tables: &mut [NewTable], lines: &[&str]) -> Re
         }
         line(out, "table", keys.iter().flat_map(|(k, all)| all.iter().map(move |v| (k, v))))?;
         for c in &t.columns {
-            let others = c.keys().filter(|k| !ORDER.contains(k));
+            let is_type = |k: &str| CORE.dialect_of_type(k).is_some();
+            let others = c.keys().filter(|k| !ORDER.contains(k) && !is_type(k));
+            let ordered = ORDER.into_iter().flat_map(|o| if o == SQL_TYPE { c.keys().filter(|k| is_type(k)).collect() } else { vec![o] });
             let flag = |k: &str| CORE.lines["column"].keys.get(k).is_some_and(|d| d.kind == "flag");
-            let written = ORDER.into_iter().chain(others).flat_map(|k| c.all(k).iter().map(move |v| (k, v)));
+            let written = ordered.chain(others).flat_map(|k| c.all(k).iter().map(move |v| (k, v)));
             line(out, "column", written.filter(|(k, v)| !(flag(k) && *v == "0")))?;
         }
         for s in &t.lines {

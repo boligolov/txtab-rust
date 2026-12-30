@@ -4,7 +4,7 @@ use indexmap::IndexMap;
 
 /// The keys of a system line as they are written: `name=amount null=NA null=-`.
 ///
-/// A key that may be repeated (`null`, `true`, `false`, `sql-type`) has all its values, any other has one.
+/// A key that may be repeated (`null`, `true`, `false`) has all its values, any other has one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Attrs {
     map: IndexMap<String, Vec<String>>,

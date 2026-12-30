@@ -66,6 +66,9 @@ pub(crate) struct Line {
     pub misplaced_keys: Vec<String>,
     #[serde(default)]
     pub keys: Map<Key>,
+    /// Keys that end with a SQL dialect, by what is before it.
+    #[serde(default)]
+    pub dialect_keys: Map<Key>,
     /// Of agg-*; that of meta-* is only prose.
     #[serde(default)]
     pub known: serde_json::Value,
@@ -202,9 +205,29 @@ pub(crate) fn code(code: &str) -> &'static Code {
     CORE.codes.get(code).or_else(|| EXTENSIONS.values().find_map(|x| x.codes.get(code))).expect("a code of the specification")
 }
 
+/// A key that starts so ends with a dialect.
+pub(crate) const SQL_TYPE: &str = "sql-type-";
+
 impl Core {
+    /// What core.json says about a key of a line.
+    pub fn key(&self, line: &str, key: &str) -> Option<&Key> {
+        let line = &self.lines[line];
+        let ends_with_dialect = |start: &str| key.strip_prefix(start).is_some_and(|d| self.is_dialect(d));
+        line.keys.get(key).or_else(|| line.dialect_keys.iter().find(|(start, _)| ends_with_dialect(start)).map(|(_, d)| d))
+    }
+
+    /// Is it written like a SQL dialect? It may be one that is not known.
+    pub fn is_dialect(&self, s: &str) -> bool {
+        regex(&self.sql.dialect_pattern).is_match(s)
+    }
+
+    /// The dialect at the end of a key such as `sql-type-postgres-17`.
+    pub fn dialect_of_type<'a>(&self, key: &'a str) -> Option<&'a str> {
+        key.strip_prefix(SQL_TYPE).filter(|d| self.is_dialect(d))
+    }
+
     pub fn is_list(&self, line: &str, key: &str) -> bool {
-        self.lines[line].keys.get(key).is_some_and(|k| k.list)
+        self.key(line, key).is_some_and(|k| k.list)
     }
 
     pub fn is_custom(&self, key: &str) -> bool {

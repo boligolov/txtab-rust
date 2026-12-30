@@ -131,7 +131,7 @@ impl Column {
 
     fn keep_native(&mut self, dialect: &str) {
         if !self.native.is_empty() {
-            self.attrs.set("sql-type", format!("{dialect} {}", self.native));
+            self.attrs.set(format!("sql-type-{dialect}"), &self.native);
         }
     }
 }

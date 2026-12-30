@@ -218,7 +218,7 @@ pub struct Sql {
     pub table: Option<usize>,
     /// `sql-pre-data`, `sql-post-data` or `sql-dql`.
     pub keyword: String,
-    /// `postgres`, `mysql-8`…
+    /// `postgres`, `mysql-8-4`…
     pub dialect: String,
     pub source: SqlSource,
     pub line: usize,

@@ -9,6 +9,7 @@
 //!
 //! This only writes SQL. It never runs any. Nothing is dropped silently: what a database cannot do is in [`Script::notes`].
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::LazyLock;
@@ -22,7 +23,7 @@ use crate::attrs::Attrs;
 use crate::model::{Doc, Record, Sql, SqlSource, Table};
 use crate::parse::{BOM, unescape};
 use crate::types::{Type, base64, date_of, elements, seconds};
-use crate::vocab::regex;
+use crate::vocab::{CORE, regex};
 
 type Map<T> = IndexMap<String, T>;
 
@@ -258,7 +259,8 @@ struct Col {
     unsigned: bool,
     identity: bool,
     /// Dialect → type.
-    sql_types: HashMap<String, String>,
+    /// The type it has of its own in this database.
+    own_type: Option<String>,
     /// The number of the next record, when the records are known.
     start: Option<i128>,
 }
@@ -378,7 +380,7 @@ pub fn statements<E: From<DdlError>>(
         if t.records.is_empty() {
             continue;
         }
-        let tab = table(t, n, rules, script.schemas);
+        let tab = table(t, n, rules, dialect, script.schemas);
         let name = rules.full(&tab.place)?;
         let columns: Vec<Col> = tab.columns.into_iter().filter(|c| c.position < t.width.unwrap_or(0)).collect();
         let numbered = columns.iter().any(|c| c.identity);
@@ -451,7 +453,7 @@ fn matches_whole(pattern: Option<&String>, s: &str) -> bool {
 
 impl Rules {
     fn sql_type(&self, c: &Col, db: &str, key: bool, notes: &mut Vec<String>) -> Result<String> {
-        if let Some(own) = c.sql_types.get(db).filter(|t| !t.is_empty()) {
+        if let Some(own) = &c.own_type {
             return Ok(own.clone());
         }
         let mut note = |n: &str| notes.push(format!("{}: {n}", c.name));
@@ -605,8 +607,8 @@ fn check(t: &Tab, c: &Col, db: &str, sql: &str, needed: bool, rules: &Rules, not
     let unknown = |own: &String| !own.is_empty() && !matches_whole(rules.own_types.get(kind), &own.to_lowercase());
     let why = if c.typ.array {
         "the column is an array"
-    } else if c.sql_types.get(db).is_some_and(unknown) {
-        "the type is from sql-type"
+    } else if c.own_type.as_ref().is_some_and(unknown) {
+        "the type is written for this database"
     } else if c.identity && not_on("identity") {
         "the database numbers the column"
     } else if t.foreign_keys.iter().any(|f| changes(&f)) {
@@ -982,7 +984,7 @@ fn create(t: &Tab, db: &str, rules: &Rules, tables: &HashMap<String, Tab>) -> Re
 }
 
 /// A table of a file, its columns in the order of the data.
-fn table(t: &Table, name: &str, rules: &Rules, schemas: bool) -> Tab {
+fn table(t: &Table, name: &str, rules: &Rules, dialect: &str, schemas: bool) -> Tab {
     let string = Type::parse("string").expect("a type");
     let (mut columns, mut notes) = (Vec::new(), Vec::new());
     for c in &t.columns {
@@ -1001,7 +1003,7 @@ fn table(t: &Table, name: &str, rules: &Rules, schemas: bool) -> Tab {
             required: a.flag("required"),
             unsigned: a.flag("unsigned"),
             identity: a.flag("identity"),
-            sql_types: a.all("sql-type").iter().filter_map(|x| x.split_once(' ')).map(|(d, t)| (base_of(d).to_owned(), t.trim().to_owned())).collect(),
+            own_type: own_type(a, dialect),
             start: t.read.then(|| last.unwrap_or(0).max(0) + 1),
             attrs: a.clone(),
             limits: c.limits.clone(),
@@ -1025,7 +1027,7 @@ fn table(t: &Table, name: &str, rules: &Rules, schemas: bool) -> Tab {
             required: false,
             unsigned: false,
             identity: false,
-            sql_types: HashMap::new(),
+            own_type: None,
             start: None,
         });
     }
@@ -1056,19 +1058,27 @@ fn table(t: &Table, name: &str, rules: &Rules, schemas: bool) -> Tab {
     }
 }
 
-/// Is a `# sql-` line of this dialect for this target? Versions count when both have one.
+/// Is SQL written for this dialect meant for this target? `postgres-17` is for `postgres`, `postgres-17` and `postgres-17-1`.
 pub fn matches(written: &str, target: &str) -> bool {
-    let version = |d: &str| d.split_once('-').map(|(_, v)| v.to_owned()).filter(|v| !v.is_empty());
-    let same = match (version(written), version(target)) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    };
-    base_of(written) == base_of(target) && same
+    written.split('-').zip(target.split('-')).all(|(a, b)| a == b)
+}
+
+/// The type a column has of its own in a database: the closest version counts, then the shortest, then the last.
+fn own_type(a: &Attrs, target: &str) -> Option<String> {
+    let parts = |d: &str| d.split('-').count();
+    let dialects = a.keys().filter_map(|k| Some((k, CORE.dialect_of_type(k)?))).filter(|(_, d)| matches(d, target));
+    let (key, _) = dialects.max_by_key(|(_, d)| (parts(d).min(parts(target)), Reverse(parts(d))))?;
+    a.get(key).map(|t| t.trim_matches(' ').to_owned())
+}
+
+fn check_target(dialect: &str) -> Result<()> {
+    if CORE.is_dialect(dialect) { Ok(()) } else { refuse(format!("{dialect} is no SQL dialect: write it like postgres or mysql-8-4")) }
 }
 
 /// The SQL written in the file for a database, in the order to run it: `sql-pre-data`, `sql-post-data`, then the queries
 /// of `sql-dql`, which are no part of loading. `keyword`: only these lines. Scripts are read; nothing is run.
 pub fn sql_for(doc: &Doc, dialect: &str, keyword: Option<&str>) -> Result<Vec<String>> {
+    check_target(dialect)?;
     let all = ["sql-pre-data", "sql-post-data", "sql-dql"];
     let of = |kind: &str| doc.sql.iter().filter(move |s| s.keyword == kind && matches(&s.dialect, dialect)).collect::<Vec<_>>();
     all.iter().filter(|k| keyword.is_none_or(|only| only == **k)).flat_map(|k| of(k)).map(|s| statement(doc, s)).collect()
@@ -1090,7 +1100,7 @@ fn statement(doc: &Doc, s: &Sql) -> Result<String> {
 /// The name of a table of a script, in quotes, as the database knows it.
 pub fn full_name(doc: &Doc, dialect: &str, script: &Script, name: &str) -> Result<String> {
     let Some(rules) = RULES.get(base_of(dialect)) else { return refuse(format!("no rules for {dialect}")) };
-    doc.table(name).map_or_else(|| refuse(format!("no table {name}")), |t| rules.full(&table(t, name, rules, script.schemas).place))
+    doc.table(name).map_or_else(|| refuse(format!("no table {name}")), |t| rules.full(&table(t, name, rules, dialect, script.schemas).place))
 }
 
 /// Everything that makes the tables of a file in a database: `postgres`, `mysql`, or with a version, `postgres-17`.
@@ -1106,6 +1116,7 @@ pub fn script_in_schemas(doc: &Doc, dialect: &str) -> Result<Script> {
 
 fn make(doc: &Doc, dialect: &str, schemas: bool) -> Result<Script> {
     static CREATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\Acreate\s+table\b").expect("a regular expression"));
+    check_target(dialect)?;
     let db = base_of(dialect);
     let Some(rules) = RULES.get(db) else {
         return refuse(format!("no rules for {dialect}; there are rules for {}", dialects().collect::<Vec<_>>().join(", ")));
@@ -1123,7 +1134,7 @@ fn make(doc: &Doc, dialect: &str, schemas: bool) -> Result<Script> {
     let mut all = Vec::new();
     for t in &doc.tables {
         match &t.name {
-            Some(n) => all.push(table(t, n, rules, schemas)),
+            Some(n) => all.push(table(t, n, rules, dialect, schemas)),
             None if own.contains_key(&t.position) => {}
             None => return refuse(format!("table {} has no name: write # table name=…", t.position)),
         }
@@ -1164,4 +1175,19 @@ fn make(doc: &Doc, dialect: &str, schemas: bool) -> Result<Script> {
     out.after.append(&mut last);
     out.notes.extend_from_slice(&rules.warnings);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialects_with_versions() {
+        assert!(matches("postgres-17", "postgres-17-1") && matches("postgres-17-1", "postgres-17") && matches("postgres-17", "postgres"));
+        assert!(!matches("postgres-1", "postgres-17") && !matches("postgres-17-2", "postgres-17-1") && !matches("mysql", "postgres"));
+        let doc = crate::parse(b"# texttables=1\n# table name=t\na\n1\n");
+        for dialect in ["mysql-8.4", "postgres-", "Postgres"] {
+            assert!(script(&doc, dialect).is_err() && sql_for(&doc, dialect, None).is_err(), "{dialect}");
+        }
+    }
 }
