@@ -44,12 +44,30 @@ struct Rules {
     default_in_parentheses: Option<String>,
     identity: Identity,
     comments: Comments,
+    length: Length,
+    schemas: Option<Schemas>,
     #[serde(default)]
     after_table: String,
     not_null: Option<NotNull>,
     keys: Keys,
     #[serde(default)]
     warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Length {
+    sql: String,
+    not_on: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Schemas {
+    create: Option<String>,
+    #[serde(default)]
+    default: String,
+    #[serde(default)]
+    foreign_key: String,
+    note: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -76,6 +94,8 @@ struct TypeRule {
     max: Map<u64>,
     #[serde(default)]
     key: bool,
+    #[serde(default)]
+    text: bool,
     note: Option<String>,
 }
 
@@ -131,7 +151,12 @@ struct Keys {
     foreign_key: String,
     index: String,
     check: String,
+    #[serde(default)]
+    check_null: bool,
+    #[serde(default)]
+    check_not_on: Vec<String>,
     on_delete: Vec<String>,
+    on_update: Vec<String>,
     #[serde(default)]
     on_delete_not_on: Vec<String>,
     #[serde(default)]
@@ -210,17 +235,23 @@ pub struct Script {
     pub notes: Vec<String>,
     /// The tables in the order to fill them.
     pub order: Vec<String>,
+    /// The tables are in the schemas of the file.
+    pub schemas: bool,
 }
 
 /// A column with what a database has to know.
 #[derive(Clone)]
 struct Col {
     name: String,
+    /// The name in the database.
+    sql_name: String,
     position: usize,
     typ: Type,
     attrs: Attrs,
     default: Option<String>,
     choices: Vec<String>,
+    /// The constraints that make sense.
+    limits: IndexMap<String, String>,
     required: bool,
     unsigned: bool,
     identity: bool,
@@ -230,9 +261,18 @@ struct Col {
     start: Option<i128>,
 }
 
+/// Where a table is in the database.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Place {
+    /// When the schemas are asked for, and the database has them.
+    schema: Option<String>,
+    name: String,
+}
+
 #[derive(Clone)]
 struct Tab {
     name: String,
+    place: Place,
     schema: Option<String>,
     description: Option<String>,
     primary_key: Vec<String>,
@@ -250,6 +290,51 @@ struct Fk {
     target: Vec<String>,
     /// Empty when there is none.
     on_delete: String,
+    on_update: String,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Event {
+    Delete,
+    Update,
+}
+
+impl Event {
+    const ALL: [Self; 2] = [Self::Delete, Self::Update];
+
+    fn says(self) -> &'static str {
+        if self == Self::Delete { "on delete" } else { "on update" }
+    }
+
+    fn known(self, k: &Keys) -> &[String] {
+        if self == Self::Delete { &k.on_delete } else { &k.on_update }
+    }
+}
+
+impl Fk {
+    fn act(&self, e: Event) -> &str {
+        if e == Event::Delete { &self.on_delete } else { &self.on_update }
+    }
+
+    fn drop_act(&mut self, e: Event) {
+        if e == Event::Delete { &mut self.on_delete } else { &mut self.on_update }.clear();
+    }
+
+    /// Does the database know what it does then?
+    fn known(&self, e: Event, k: &Keys) -> bool {
+        e.known(k).contains(&dashed(self.act(e)))
+    }
+}
+
+fn dashed(act: &str) -> String {
+    act.replace(' ', "-")
+}
+
+impl Tab {
+    /// The names of its columns in the database.
+    fn in_db(&self, names: &[String]) -> Vec<String> {
+        names.iter().map(|n| self.columns.iter().find(|c| c.name == *n).map_or(n, |c| &c.sql_name).clone()).collect()
+    }
 }
 
 /// Fills in `{name}` places.
@@ -291,14 +376,15 @@ pub fn statements<E: From<DdlError>>(
         if t.records.is_empty() {
             continue;
         }
-        let columns: Vec<Col> = table(t, n).columns.into_iter().filter(|c| c.position < t.width.unwrap_or(0)).collect();
-        let name = rules.quote(n)?;
+        let tab = table(t, n, rules, script.schemas);
+        let name = rules.full(&tab.place)?;
+        let columns: Vec<Col> = tab.columns.into_iter().filter(|c| c.position < t.width.unwrap_or(0)).collect();
         let numbered = columns.iter().any(|c| c.identity);
         let own = |all: &'static [String]| {
             all.iter().filter(move |q| numbered && q.contains("identity_insert")).map(|q| fill(q, &[("table", &name)])).collect::<Vec<_>>()
         };
         own(&rules.identity.before_data).iter().try_for_each(|q| each(q))?;
-        let names = rules.quote_all(&columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())?;
+        let names = rules.quote_all(&columns.iter().map(|c| c.sql_name.clone()).collect::<Vec<_>>())?;
         let head = format!("insert into {name} ({names}) values\n");
         let groups = if rules.keys.foreign_key == "in_table, target first" { levels(t) } else { vec![t.records.iter().collect()] };
         for group in groups {
@@ -377,9 +463,18 @@ impl Rules {
                 _ => refuse(format!("{}: no arrays in {db}", c.name)),
             };
         }
+        let (sql, rule) = self.type_rule(c, db, key)?;
+        if let Some(n) = rule.and_then(|r| r.note.as_ref()) {
+            note(n);
+        }
+        Ok(sql)
+    }
+
+    /// The SQL of a type that is no array, and the rule it is from.
+    fn type_rule(&self, c: &Col, db: &str, key: bool) -> Result<(String, Option<&TypeRule>)> {
         let name = format!("{}{}", c.typ.name(), if c.unsigned && c.typ.is_integer() { " unsigned" } else { "" });
         let rules = match self.types.get(&name) {
-            Some(TypeRules::Sql(sql)) => return Ok(sql.clone()),
+            Some(TypeRules::Sql(sql)) => return Ok((sql.clone(), None)),
             Some(TypeRules::Many(all)) => &all[..],
             Some(TypeRules::One(r)) => std::slice::from_ref(r),
             None => &[],
@@ -390,11 +485,8 @@ impl Rules {
             if !fits || r.key && !key {
                 continue;
             }
-            if let Some(n) = &r.note {
-                note(n);
-            }
             let sizes: Vec<(&str, String)> = ["length", "precision", "scale", "fraction"].into_iter().filter_map(|k| Some((k, size(k)?.to_string()))).collect();
-            return Ok(fill(&r.sql, &sizes.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()));
+            return Ok((fill(&r.sql, &sizes.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()), Some(r)));
         }
         refuse(format!("{}: no type for {} in {db}", c.name, c.typ))
     }
@@ -410,6 +502,11 @@ impl Rules {
         }
         let (a, b) = &self.quote;
         Ok(format!("{a}{}{b}", n.replace(b, &b.repeat(2))))
+    }
+
+    fn full(&self, p: &Place) -> Result<String> {
+        let schema = p.schema.as_ref().map_or(Ok(String::new()), |s| Ok(self.quote(s)? + "."))?;
+        Ok(schema + &self.quote(&p.name)?)
     }
 
     fn quote_all(&self, names: &[String]) -> Result<String> {
@@ -479,6 +576,85 @@ impl Rules {
     }
 }
 
+/// The condition of the CHECK of a column. What cannot be checked is reported. `sql`: its type.
+fn check(t: &Tab, c: &Col, db: &str, sql: &str, needed: bool, rules: &Rules, notes: &mut Vec<String>) -> Result<Option<String>> {
+    let k = &rules.keys;
+    let name = rules.quote(&c.sql_name)?;
+    let mut left = |keys: &[&str], why: &str| {
+        if !keys.is_empty() {
+            notes.push(format!("{}: {} not checked: {why}", c.name, keys.join(", ")));
+        }
+    };
+    let there = |keys: [&'static str; 2]| keys.into_iter().filter(|k| c.limits.contains_key(*k)).collect::<Vec<_>>();
+    if c.limits.contains_key("pattern") {
+        left(&["pattern"], "every database has its own regular expressions");
+    }
+    let (mut bounds, mut lengths) = (there(["min", "max"]), there(["len-min", "len-max"]));
+    let all = [if c.choices.is_empty() { &[][..] } else { &["enum"] }, &bounds, &lengths].concat();
+    let not_on = |what: &str| k.check_not_on.iter().any(|x| x == what);
+    let changes = |f: &&Fk| {
+        f.columns.contains(&c.name) && Event::ALL.iter().any(|e| f.known(*e, k) && not_on(&format!("{} {}", e.says().replace(' ', "-"), dashed(f.act(*e)))))
+    };
+    let why = if c.sql_types.get(db).is_some_and(|t| !t.is_empty()) {
+        "the type is from sql-type"
+    } else if c.typ.array {
+        "the column is an array"
+    } else if c.identity && not_on("identity") {
+        "the database numbers the column"
+    } else if t.foreign_keys.iter().any(|f| changes(&f)) {
+        "a foreign key changes the column"
+    } else {
+        ""
+    };
+    if !why.is_empty() {
+        left(&all, why);
+        return Ok(None);
+    }
+
+    let mut parts = Vec::new();
+    if !c.choices.is_empty() {
+        let one = |v: &String| if c.typ.is_integer() { rules.value(v, c, c.typ, db) } else { Ok(rules.text(v)) };
+        parts.push(format!("{name} in ({})", c.choices.iter().map(one).collect::<Result<Vec<_>>>()?.join(", ")));
+    }
+    let compared = |k: &str| if k.ends_with("min") { ">=" } else { "<=" };
+    if c.attrs.has("separator") {
+        left(&[&bounds[..], &lengths].concat(), "they are for the parts of a value");
+        (bounds, lengths) = (Vec::new(), Vec::new());
+    }
+    if let Some(typ) = c.attrs.get("parse-as") {
+        left(&bounds, &format!("the column is a text, not a {typ}"));
+    } else if !bounds.is_empty() && rules.type_rule(c, db, false)?.1.is_some_and(|r| r.text) {
+        left(&bounds, "the database keeps the values as text");
+    } else {
+        for k in bounds {
+            let bound = &c.limits[k];
+            if bound.trim_start_matches('-') == "Infinity" && rules.literals.special_numbers.is_none() {
+                left(&[k], &format!("the database has no {bound}"));
+                continue;
+            }
+            let v = rules.value(bound, c, c.typ, db)?;
+            // 0.1 of 32 bits is not 0.1 of 64
+            let v = if c.typ.name() == "float" { format!("cast({v} as {sql})") } else { v };
+            parts.push(format!("{name} {} {v}", compared(k)));
+        }
+    }
+    if c.typ.name() != "string" {
+        left(&lengths, "the column is no text in the database");
+    } else if matches_whole(rules.length.not_on.as_ref(), sql) {
+        left(&lengths, "the database does not count the characters of a long text");
+    } else {
+        for k in lengths {
+            let n = c.limits[k].trim_start_matches('0');
+            parts.push(format!("{} {} {}", fill(&rules.length.sql, &[("name", &name)]), compared(k), if n.is_empty() { "0" } else { n }));
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    let all = parts.join(" and ");
+    Ok(Some(if k.check_null && !needed { format!("{name} is null or ({all})") } else { all }))
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -499,10 +675,18 @@ fn push_new<T: PartialEq>(all: &mut Vec<T>, x: T) {
 }
 
 /// Tables in the order to create them, with the foreign keys the database can have. `own`: tables made by other SQL.
-fn ordered(all: Vec<Tab>, rules: &Rules, own: &HashSet<String>) -> Vec<Tab> {
+fn ordered(mut all: Vec<Tab>, rules: &Rules, own: &HashSet<String>) -> Vec<Tab> {
     let k = &rules.keys;
     if k.foreign_key == "none" {
         return all;
+    }
+    if rules.schemas.as_ref().is_some_and(|s| s.foreign_key == "in one schema") {
+        let schemas: HashMap<String, Option<String>> = all.iter().map(|t| (t.name.clone(), t.place.schema.clone())).collect();
+        for t in &mut all {
+            let (stay, apart): (Vec<_>, Vec<_>) = std::mem::take(&mut t.foreign_keys).into_iter().partition(|f| schemas.get(&f.table) == Some(&t.place.schema));
+            t.foreign_keys = stay;
+            t.notes.extend(apart.iter().map(|f| format!("the foreign key to {} is left out: it is in another schema", f.table)));
+        }
     }
     let mut keys: HashMap<String, Vec<Vec<String>>> = HashMap::new();
     for t in &all {
@@ -511,7 +695,8 @@ fn ordered(all: Vec<Tab>, rules: &Rules, own: &HashSet<String>) -> Vec<Tab> {
         keys.insert(t.name.clone(), std::iter::once(&t.primary_key).chain(unique).cloned().collect());
     }
     let target_first = k.foreign_key == "in_table, target first";
-    let mut reach: IndexMap<String, HashSet<String>> = all.iter().map(|t| (t.name.clone(), HashSet::from([t.name.clone()]))).collect();
+    let reach: IndexMap<String, HashSet<String>> = all.iter().map(|t| (t.name.clone(), HashSet::from([t.name.clone()]))).collect();
+    let mut paths = [reach.clone(), reach];
     let (mut done, mut todo) = (Vec::new(), all);
     while !todo.is_empty() {
         let left: HashSet<String> = todo.iter().map(|t| t.name.clone()).collect();
@@ -538,28 +723,30 @@ fn ordered(all: Vec<Tab>, rules: &Rules, own: &HashSet<String>) -> Vec<Tab> {
                 t.notes.push(format!("the foreign key to {} is left out: it closes a circle", f.table));
                 continue;
             }
-            let known = |act: &str| k.on_delete.iter().any(|x| *x == act.replace(' ', "-"));
-            let act = f.on_delete.replace(' ', "-");
             let cols: Vec<&Col> = t.columns.iter().filter(|c| f.columns.contains(&c.name)).collect();
-            let mut needed = cols.iter().filter(|c| c.required || t.primary_key.contains(&c.name));
-            let refused = k.on_delete_not_on.iter().any(|x| match x.as_str() {
-                "identity" => cols.iter().any(|c| c.identity),
-                "set-null: required" => act == "set-null" && needed.clone().next().is_some(),
-                _ => act == "set-default" && needed.any(|c| c.default.is_none() && !c.attrs.has("default-by")),
-            });
-            if known(&act) && refused {
-                t.notes.push(format!("no on delete {} from {}: the database does not allow it for these columns", f.on_delete, f.table));
-                f.on_delete.clear();
-            }
-            if k.one_cascade_path && known(&f.on_delete) {
-                let below = reach.get(&t.name).cloned().unwrap_or_default();
-                let above = |to: &HashSet<String>| to.contains(&f.table);
-                if reach.values().any(|to| above(to) && !to.is_disjoint(&below)) {
-                    t.notes.push(format!("no on delete {} from {}: the database allows one path", f.on_delete, f.table));
-                    f.on_delete.clear();
-                } else {
-                    for to in reach.values_mut().filter(|to| to.contains(&f.table)) {
-                        to.extend(below.iter().cloned());
+            let needed: Vec<&&Col> = cols.iter().filter(|c| c.required || t.primary_key.contains(&c.name)).collect();
+            for (e, reach) in Event::ALL.into_iter().zip(&mut paths) {
+                if !f.known(e, k) {
+                    continue;
+                }
+                let (act, says) = (f.act(e).to_owned(), e.says());
+                let refused = k.on_delete_not_on.iter().any(|x| match x.as_str() {
+                    "identity" => cols.iter().any(|c| c.identity),
+                    "set-null: required" => act == "set null" && !needed.is_empty(),
+                    _ => act == "set default" && needed.iter().any(|c| c.default.is_none() && !c.attrs.has("default-by")),
+                });
+                if refused {
+                    t.notes.push(format!("no {says} {act} from {}: the database does not allow it for these columns", f.table));
+                    f.drop_act(e);
+                } else if k.one_cascade_path {
+                    let below = reach.get(&t.name).cloned().unwrap_or_default();
+                    if reach.values().any(|to| to.contains(&f.table) && !to.is_disjoint(&below)) {
+                        t.notes.push(format!("no {says} {act} from {}: the database allows one path", f.table));
+                        f.drop_act(e);
+                    } else {
+                        for to in reach.values_mut().filter(|to| to.contains(&f.table)) {
+                            to.extend(below.iter().cloned());
+                        }
                     }
                 }
             }
@@ -578,13 +765,18 @@ struct Created {
     notes: Vec<String>,
 }
 
-fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
+fn create(t: &Tab, db: &str, rules: &Rules, tables: &HashMap<String, Tab>) -> Result<Created> {
     static LENGTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A(varchar|varbinary|char|binary)\((\d+)\)").expect("a regular expression"));
     static FRACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d)\)").expect("a regular expression"));
     let (k, comments) = (&rules.keys, &rules.comments);
     let mut out = Created { notes: t.notes.clone(), ..Created::default() };
-    let (table, table_text) = (rules.quote(&t.name)?, rules.text(&t.name));
-    if let Some(s) = &t.schema {
+    let (table, table_text) = (rules.full(&t.place)?, rules.text(&t.place.name));
+    let schema_text = rules.text(t.place.schema.as_deref().or(rules.schemas.as_ref().map(|s| s.default.as_str())).unwrap_or_default());
+    let mut taken = HashSet::new();
+    if let Some(c) = t.columns.iter().find(|c| !taken.insert(&c.sql_name)) {
+        return refuse(format!("{}: two columns are called {} in the database", t.name, c.sql_name));
+    }
+    if let Some(s) = t.schema.as_ref().filter(|_| t.place.schema.is_none()) {
         out.notes.push(format!("schema {s} is not used: the table goes where the connection points"));
     }
     let sets = t.unique.iter().chain(&t.index).chain(t.foreign_keys.iter().map(|f| &f.columns));
@@ -627,7 +819,7 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
     let (mut lines, mut extra) = (Vec::new(), Vec::new());
     let mut pk_done = false;
     for c in &t.columns {
-        let (n, name) = (&c.name, rules.quote(&c.name)?);
+        let (n, name) = (&c.name, rules.quote(&c.sql_name)?);
         let mut ty = rules.sql_type(c, db, is_key(c), &mut out.notes)?;
         if c.identity {
             ty = rules.identity.types.get(&ty).cloned().unwrap_or(ty);
@@ -637,15 +829,22 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
         if let Some(x) = rules.not_null.as_ref().filter(|x| !needed && !ty.starts_with(&x.except)) {
             ty = x.nullable.replace("{type}", &ty);
         }
-        let name_text = rules.text(n);
-        let filled = [("table", table.as_str()), ("name", &name), ("type", &plain), ("table_text", &table_text), ("name_text", &name_text)];
+        let name_text = rules.text(&c.sql_name);
+        let filled = [
+            ("table", table.as_str()),
+            ("name", &name),
+            ("type", &plain),
+            ("table_text", &table_text),
+            ("name_text", &name_text),
+            ("schema_text", &schema_text),
+        ];
         let mut line = format!("{name} {ty}");
         if c.identity {
             let i = &rules.identity;
             match i.column.as_ref().filter(|_| !i.only_primary_key || *pk == [n.clone()]) {
                 None => out.notes.push(format!("{n}: {}", i.note.as_deref().unwrap_or("no numbering of new records outside the primary key"))),
                 Some(column) => {
-                    let sequence = rules.quote(&short(format!("seq_{}_{n}", t.name)))?;
+                    let sequence = rules.full(&Place { name: short(format!("seq_{}_{n}", t.name)), ..t.place.clone() })?;
                     let sequence_text = rules.text(&sequence);
                     let filled = [&filled[..], &[("sequence", &sequence), ("sequence_text", &sequence_text)]].concat();
                     for x in &i.before {
@@ -681,18 +880,6 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
         if needed && rules.not_null.is_none() && !(pk_done && *pk == [n.clone()]) {
             line += " not null";
         }
-        if !c.choices.is_empty() && !c.sql_types.contains_key(db) && !c.typ.array {
-            let one = |v: &String| if c.typ.is_integer() { rules.value(v, c, c.typ, db) } else { Ok(rules.text(v)) };
-            let check = format!("{name} in ({})", c.choices.iter().map(one).collect::<Result<Vec<_>>>()?.join(", "));
-            let own = || rules.quote(&short(format!("ck_{}_{n}", t.name)));
-            if k.check != "in_table" {
-                out.after.push(format!("alter table {table} add constraint {} check {check}", own()?));
-            } else if k.check_named {
-                line += &format!(" constraint {} check ({check})", own()?);
-            } else {
-                line += &format!(" check ({check})");
-            }
-        }
         if let Some(d) = c.attrs.get("description").filter(|d| !d.is_empty()) {
             let text = rules.text(d);
             let filled = [&filled[..], &[("text", &text)]].concat();
@@ -704,24 +891,34 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
                 out.notes.extend(comments.note.clone());
             }
         }
+        if let Some(condition) = check(t, c, db, &sql[n.as_str()], needed, rules, &mut out.notes)? {
+            let own = || rules.quote(&short(format!("ck_{}_{n}", t.name)));
+            if k.check != "in_table" {
+                out.after.push(format!("alter table {table} add constraint {} check ({condition})", own()?));
+            } else if k.check_named {
+                line += &format!(" constraint {} check ({condition})", own()?);
+            } else {
+                line += &format!(" check ({condition})");
+            }
+        }
         lines.push(line);
     }
     lines.append(&mut extra);
     if !pk.is_empty() && k.primary_key == "none" {
         out.notes.push("the primary key is not checked".to_owned());
     } else if !pk.is_empty() && !pk_done {
-        lines.push(format!("primary key ({})", rules.quote_all(pk)?));
+        lines.push(format!("primary key ({})", rules.quote_all(&t.in_db(pk))?));
     }
     for (i, u) in unique.into_iter().enumerate() {
         let full = u.iter().all(|n| pk.contains(n) || t.columns.iter().any(|c| c.required && c.name == *n));
-        let names = rules.quote_all(u)?;
+        let names = rules.quote_all(&t.in_db(u))?;
         if k.unique == "none" {
             out.notes.push("no unique keys".to_owned());
         } else if k.unique == "ok" || full {
             lines.push(format!("unique ({names})"));
         } else {
             // nulls would count as equal
-            let some = u.iter().map(|n| Ok(format!("{} is not null", rules.quote(n)?))).collect::<Result<Vec<_>>>()?.join(" and ");
+            let some = t.in_db(u).iter().map(|n| Ok(format!("{} is not null", rules.quote(n)?))).collect::<Result<Vec<_>>>()?.join(" and ");
             out.after.push(format!("create unique index {} on {table} ({names}) where {some}", rules.quote(&short(format!("uq_{}_{i}", t.name)))?));
         }
     }
@@ -729,7 +926,7 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
         if k.index == "none" {
             out.notes.push("no indexes".to_owned());
         } else {
-            out.after.push(format!("create index {} on {table} ({})", rules.quote(&short(format!("ix_{}_{i}", t.name)))?, rules.quote_all(x)?));
+            out.after.push(format!("create index {} on {table} ({})", rules.quote(&short(format!("ix_{}_{i}", t.name)))?, rules.quote_all(&t.in_db(x))?));
         }
     }
     for (i, f) in foreign_keys.into_iter().enumerate() {
@@ -737,12 +934,16 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
             out.notes.push("no foreign keys".to_owned());
             continue;
         }
-        let mut q = format!("foreign key ({}) references {} ({})", rules.quote_all(&f.columns)?, rules.quote(&f.table)?, rules.quote_all(&f.target)?);
-        if !f.on_delete.is_empty() && f.on_delete != "no action" {
-            if k.on_delete.contains(&f.on_delete.replace(' ', "-")) {
-                q += &format!(" on delete {}", f.on_delete);
+        let to = &tables[&f.table];
+        let (columns, target) = (rules.quote_all(&t.in_db(&f.columns))?, rules.quote_all(&to.in_db(&f.target))?);
+        let mut q = format!("foreign key ({columns}) references {} ({target})", rules.full(&to.place)?);
+        for e in Event::ALL {
+            let (act, says) = (f.act(e), e.says());
+            if matches!(act, "" | "no action") {
+            } else if f.known(e, k) {
+                q += &format!(" {says} {act}");
             } else {
-                out.notes.push(format!("no on delete {}", f.on_delete));
+                out.notes.push(format!("no {says} {act}"));
             }
         }
         if k.foreign_key.starts_with("in_table") {
@@ -753,11 +954,11 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
             out.foreign_keys.push(format!("alter table {table} add {q}"));
         }
     }
-    let key = if pk.is_empty() { "tuple()".to_owned() } else { format!("({})", rules.quote_all(pk)?) };
+    let key = if pk.is_empty() { "tuple()".to_owned() } else { format!("({})", rules.quote_all(&t.in_db(pk))?) };
     let mut end = rules.after_table.replace("{key}", &key);
     if let Some(d) = t.description.as_deref().filter(|d| !d.is_empty()) {
         let text = rules.text(d);
-        let filled = [("table", table.as_str()), ("table_text", &table_text), ("text", &text)];
+        let filled = [("table", table.as_str()), ("table_text", &table_text), ("schema_text", &schema_text), ("text", &text)];
         if let Some(x) = &comments.in_table {
             end += &fill(x, &filled);
         } else if let Some(x) = &comments.table {
@@ -773,7 +974,7 @@ fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
 }
 
 /// A table of a file, its columns in the order of the data.
-fn table(t: &Table, name: &str) -> Tab {
+fn table(t: &Table, name: &str, rules: &Rules, schemas: bool) -> Tab {
     let string = Type::parse("string").expect("a type");
     let (mut columns, mut notes) = (Vec::new(), Vec::new());
     for c in &t.columns {
@@ -795,6 +996,8 @@ fn table(t: &Table, name: &str) -> Tab {
             sql_types: a.all("sql-type").iter().filter_map(|x| x.split_once(' ')).map(|(d, t)| (base_of(d).to_owned(), t.trim().to_owned())).collect(),
             start: t.read.then(|| last.unwrap_or(0).max(0) + 1),
             attrs: a.clone(),
+            limits: c.limits.clone(),
+            sql_name: a.get("sql-name").unwrap_or(&name).to_owned(),
             name,
         });
     }
@@ -803,7 +1006,9 @@ fn table(t: &Table, name: &str) -> Tab {
         let name = cell.unwrap_or_else(|| format!("column_{p}"));
         notes.push(format!("{name}: not described: taken for a text"));
         columns.push(Col {
+            sql_name: name.clone(),
             name,
+            limits: IndexMap::new(),
             position: p,
             typ: string,
             attrs: Attrs::new(),
@@ -820,6 +1025,10 @@ fn table(t: &Table, name: &str) -> Tab {
     let single = columns.iter().filter(|c| c.attrs.flag("unique")).map(|c| vec![c.name.clone()]);
     Tab {
         name: name.to_owned(),
+        place: Place {
+            schema: t.keys.get("schema").filter(|_| schemas && rules.schemas.is_some()).map(str::to_owned),
+            name: t.keys.get("sql-name").unwrap_or(name).to_owned(),
+        },
         schema: t.keys.get("schema").map(str::to_owned),
         description: t.keys.get("description").map(str::to_owned),
         primary_key: t.primary_key.clone(),
@@ -831,6 +1040,7 @@ fn table(t: &Table, name: &str) -> Tab {
                 table: f.table.clone(),
                 target: f.target.clone(),
                 on_delete: f.on_delete.as_deref().unwrap_or_default().replace('-', " "),
+                on_update: f.on_update.as_deref().unwrap_or_default().replace('-', " "),
             })
             .collect(),
         columns,
@@ -869,14 +1079,30 @@ fn statement(doc: &Doc, s: &Sql) -> Result<String> {
     }
 }
 
+/// The name of a table of a script, in quotes, as the database knows it.
+pub fn full_name(doc: &Doc, dialect: &str, script: &Script, name: &str) -> Result<String> {
+    let Some(rules) = RULES.get(base_of(dialect)) else { return refuse(format!("no rules for {dialect}")) };
+    doc.table(name).map_or_else(|| refuse(format!("no table {name}")), |t| rules.full(&table(t, name, rules, script.schemas).place))
+}
+
 /// Everything that makes the tables of a file in a database: `postgres`, `mysql`, or with a version, `postgres-17`.
+/// The tables go where the connection points.
 pub fn script(doc: &Doc, dialect: &str) -> Result<Script> {
+    make(doc, dialect, false)
+}
+
+/// The same with each table in its `schema=`. It makes the schemas that are not there.
+pub fn script_in_schemas(doc: &Doc, dialect: &str) -> Result<Script> {
+    make(doc, dialect, true)
+}
+
+fn make(doc: &Doc, dialect: &str, schemas: bool) -> Result<Script> {
     static CREATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\Acreate\s+table\b").expect("a regular expression"));
     let db = base_of(dialect);
     let Some(rules) = RULES.get(db) else {
         return refuse(format!("no rules for {dialect}; there are rules for {}", dialects().collect::<Vec<_>>().join(", ")));
     };
-    let mut out = Script::default();
+    let mut out = Script { schemas, ..Script::default() };
     let (mut own, mut last): (IndexMap<usize, Vec<String>>, Vec<String>) = (IndexMap::new(), Vec::new());
     for s in doc.sql.iter().filter(|s| s.keyword != "sql-dql" && matches(&s.dialect, dialect)) {
         let sql = statement(doc, s)?.trim_end_matches([';', ' ', '\n']).to_owned();
@@ -889,7 +1115,7 @@ pub fn script(doc: &Doc, dialect: &str) -> Result<Script> {
     let mut all = Vec::new();
     for t in &doc.tables {
         match &t.name {
-            Some(n) => all.push(table(t, n)),
+            Some(n) => all.push(table(t, n, rules, schemas)),
             None if own.contains_key(&t.position) => {}
             None => return refuse(format!("table {} has no name: write # table name=…", t.position)),
         }
@@ -897,6 +1123,8 @@ pub fn script(doc: &Doc, dialect: &str) -> Result<Script> {
     let position = |name: &str| doc.table(name).map_or(usize::MAX, |t| t.position);
     let made: HashSet<String> = all.iter().filter(|t| own.contains_key(&position(&t.name))).map(|t| t.name.clone()).collect();
     let mut foreign_keys = Vec::new();
+    let tables: HashMap<String, Tab> = all.iter().map(|t| (t.name.clone(), t.clone())).collect();
+    let (mut there, mut made_schemas) = (HashSet::new(), HashSet::new());
     for t in ordered(all, rules, &made) {
         out.order.push(t.name.clone());
         if let Some(sql) = own.shift_remove(&position(&t.name)) {
@@ -904,7 +1132,19 @@ pub fn script(doc: &Doc, dialect: &str) -> Result<Script> {
             out.notes.push(format!("{}: made by the SQL in the file", t.name));
             continue;
         }
-        let mut c = create(&t, db, rules)?;
+        if !there.insert(t.place.clone()) {
+            let hint = if schemas || t.schema.is_none() { "" } else { "; they may be in different schemas: ask for schemas" };
+            return refuse(format!("two tables are called {} in the database{hint}", t.place.name));
+        }
+        if let (Some(s), Some(rule)) = (&t.place.schema, &rules.schemas)
+            && made_schemas.insert(s.clone())
+        {
+            if let Some(sql) = &rule.create {
+                out.before.push(fill(sql, &[("schema", &rules.quote(s)?), ("schema_text", &rules.text(s))]));
+            }
+            out.notes.extend(rule.note.iter().map(|n| format!("{s}: {n}")));
+        }
+        let mut c = create(&t, db, rules, &tables)?;
         out.before.append(&mut c.before);
         out.after.append(&mut c.after);
         foreign_keys.append(&mut c.foreign_keys);

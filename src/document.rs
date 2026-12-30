@@ -157,8 +157,9 @@ fn table(doc: &Doc, t: &Table) -> Vec<String> {
     let mut list: Vec<String> = if keys.is_empty() { Vec::new() } else { vec![format!("- Primary key: {}", codes(&t.primary_key))] };
     list.extend(t.unique.iter().map(|u| format!("- Unique: {}", codes(u))));
     list.extend(t.foreign_keys.iter().map(|f| {
-        let on_delete = f.on_delete.as_ref().map_or(String::new(), |d| format!(", on delete: {d}"));
-        format!("- {} → {} ({}){on_delete}", codes(&f.columns), code(&f.table), codes(&f.target))
+        let act = |says: &str, act: &Option<String>| act.as_ref().map_or(String::new(), |a| format!(", {says}: {a}"));
+        let acts = act("on delete", &f.on_delete) + &act("on update", &f.on_update);
+        format!("- {} → {} ({}){acts}", codes(&f.columns), code(&f.table), codes(&f.target))
     }));
     out.extend(closed(list));
     let mine = notes(doc.notes.iter().filter(|n| n.table == Some(t.position)), &t.primary_key);

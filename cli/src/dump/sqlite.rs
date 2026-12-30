@@ -6,6 +6,7 @@ use regex::{Regex, RegexBuilder};
 use rusqlite::types::ValueRef;
 use txtab::{IndexMap, WriteError, ddl};
 
+use super::check;
 use super::{Catalogue, Column, ForeignKey, Found, Names, Source, base64, from_hex};
 use crate::connect::utf8;
 use crate::error::{Fail, Result, fail};
@@ -234,9 +235,9 @@ impl Catalogue for Sqlite {
     fn table(&self, s: &Source, names: &Names, table: &str) -> Result<Found> {
         static TEXTS: LazyLock<Regex> = LazyLock::new(|| regex(r#"'(?:[^']|'')*'|"(?:[^"]|"")*"|--[^\n]*|/\*.*?\*/"#));
         let body = TEXTS.replace_all(&self.sql[table], "''");
-        for word in ["CHECK", "COLLATE"] {
-            s.no(word, regex(&format!(r"\b{word}\b")).find_iter(&body).count());
-        }
+        let count = |word: &str| regex(&format!(r"\b{word}\b")).find_iter(&body).count();
+        let checks = check::of_table(&self.sql[table]).map_or_else(|| vec![None; count("CHECK")], |all| all.into_iter().map(Some).collect());
+        s.no("COLLATE", count("COLLATE"));
         for end in ["WITHOUT ROWID", "STRICT"] {
             s.no(end, usize::from(regex(&format!(r"\b{end}\b[^)]*\z")).is_match(&body)));
         }
@@ -245,6 +246,7 @@ impl Catalogue for Sqlite {
         for i in &self.columns[table] {
             let (typ, keep) = type_of(&i.declared);
             let mut c = Column::new(&i.name, &i.declared, &typ);
+            c.exact = count("COLLATE") == 0;
             c.flag("required", i.needed && !primary_key.contains(&i.name));
             c.flag("identity", primary_key == [i.name.clone()] && i.declared.eq_ignore_ascii_case("integer"));
             if keep {
@@ -273,9 +275,9 @@ impl Catalogue for Sqlite {
                 None => self.primary_key(target),
                 Some(to) => to.into_iter().map(|c| self.real(target, c)).collect(),
             };
-            let on_delete = get(4).to_lowercase().replace(' ', "-");
+            let act = |i: usize| get(i).to_lowercase().replace(' ', "-");
             let columns = k.iter().map(|r| self.real(table, r[2].as_deref().unwrap_or_default())).collect();
-            lines.extend(names.foreign_key(s, table, &ForeignKey { columns, target, target_columns, on_delete: &on_delete, on_update: get(5) != "NO ACTION" }));
+            lines.extend(names.foreign_key(s, table, &ForeignKey { columns, target, target_columns, on_delete: &act(4), on_update: &act(5) }));
         }
         let mut found = Vec::new();
         for i in pragma(s, "index_list", "name, \"unique\", origin, partial", table)? {
@@ -293,7 +295,7 @@ impl Catalogue for Sqlite {
         }
         found.sort();
         lines.extend(found.into_iter().map(|(index, cs)| format!("{} columns={cs}", if index { "index" } else { "unique" })));
-        Ok(Found { columns, primary_key, description: None, lines })
+        Ok(Found { columns, primary_key, description: None, lines, checks })
     }
 }
 

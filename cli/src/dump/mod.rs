@@ -3,6 +3,7 @@
 //! The database is only read, in one transaction, so all tables are from the same moment. What the format cannot say is
 //! counted in [`Dump::left_out`].
 
+mod check;
 mod mysql;
 mod postgres;
 mod sqlite;
@@ -69,6 +70,13 @@ impl Source {
         Some(one_line(s)).filter(|s| !s.is_empty())
     }
 
+    /// The value of `sql-name=`.
+    fn name(&self, name: &str) -> Option<String> {
+        let fits = !name.contains(['\r', '\n']);
+        self.no("name with a line break", usize::from(!fits));
+        fits.then(|| name.to_owned())
+    }
+
     /// The value of `enum=`.
     fn labels(&self, labels: Option<&Vec<String>>) -> Option<String> {
         let labels = labels?;
@@ -91,11 +99,13 @@ struct Column {
     expr: Option<String>,
     /// The type for a column with a value that does not fit its type.
     fallback: Option<&'static str>,
+    /// Texts are equal only when all their characters are.
+    exact: bool,
 }
 
 impl Column {
     fn new(name: &str, native: &str, typ: &str) -> Self {
-        Self { name: name.to_owned(), native: native.to_owned(), attrs: Attrs::new().with("type", typ), expr: None, fallback: Some("string") }
+        Self { name: name.to_owned(), native: native.to_owned(), attrs: Attrs::new().with("type", typ), expr: None, fallback: Some("string"), exact: true }
     }
 
     fn flag(&mut self, key: &str, on: bool) {
@@ -132,7 +142,7 @@ struct ForeignKey<'a> {
     /// Empty: its primary key is not known.
     target_columns: Vec<String>,
     on_delete: &'a str,
-    on_update: bool,
+    on_update: &'a str,
 }
 
 /// The chosen tables and the names they and their columns have in the file.
@@ -153,10 +163,8 @@ impl Names {
             s.no("foreign key to a table that is not in the file", 1);
             return None;
         };
-        if k.on_update {
-            s.no("ON UPDATE of a foreign key", 1);
-        }
-        let end = if matches!(k.on_delete, "" | "no-action") { String::new() } else { format!(" on-delete={}", k.on_delete) };
+        let act = |key: &str, act: &str| if matches!(act, "" | "no-action") { String::new() } else { format!(" {key}={act}") };
+        let end = act("on-delete", k.on_delete) + &act("on-update", k.on_update);
         Some(format!("foreign-key columns={} references={target}.{}{end}", self.list(table, &k.columns), self.list(k.target, &k.target_columns)))
     }
 }
@@ -167,45 +175,52 @@ struct Found {
     primary_key: Vec<String>,
     description: Option<String>,
     lines: Vec<String>,
+    /// The conditions of its CHECKs; None: one that cannot be read.
+    checks: Vec<Option<Vec<check::Token>>>,
 }
 
 /// The catalogue of a database.
 trait Catalogue {
-    /// The tables. Adds the system lines that have to stand before them.
+    /// The tables, each by a name that no other has.
     fn tables(&self) -> Vec<String>;
+    /// The schema, when there are such, and the name.
+    fn place<'a>(&'a self, table: &'a str) -> (Option<&'a str>, &'a str) {
+        (None, table)
+    }
     fn columns(&self, table: &str) -> Vec<String>;
     fn table(&self, s: &Source, names: &Names, table: &str) -> Result<Found>;
 }
 
 /// Reads the catalogue; the data is read when the tables are written.
-pub fn dump<'s>(source: &'s Source, only: &[String], schema: Option<&str>, data: bool) -> Result<Dump<'s>> {
+pub fn dump<'s>(source: &'s Source, only: &[String], schemas: &[String], data: bool) -> Result<Dump<'s>> {
     let (dialect, title) = {
         let db = source.db.borrow();
         (db.dialect, db.title.clone())
     };
-    if schema.is_some() && dialect != "postgres" {
+    if !schemas.is_empty() && dialect != "postgres" {
         return fail("a schema is for PostgreSQL; elsewhere the address names the database");
     }
     let mut lines = vec![format!("meta-source {dialect} {}", one_line(&title)), format!("meta-exported {}", now()), "meta-tool txtab".to_owned()];
     let catalogue: Box<dyn Catalogue> = match dialect {
-        "postgres" => Box::new(postgres::read(source, schema.unwrap_or("public"), &mut lines)?),
+        "postgres" => Box::new(postgres::read(source, schemas, &mut lines)?),
         "sqlite" => Box::new(sqlite::read(source, data)?),
         _ => Box::new(mysql::read(source, dialect)?),
     };
     let there = catalogue.tables();
-    let missing: Vec<&str> = only.iter().filter(|n| !there.contains(n)).map(String::as_str).collect();
+    let is = |n: &str, asked: &str| {
+        let (schema, name) = catalogue.place(n);
+        asked == name || schema.is_some_and(|s| asked == format!("{s}.{name}"))
+    };
+    let missing: Vec<&str> = only.iter().filter(|o| !there.iter().any(|n| is(n, o))).map(String::as_str).collect();
     if !missing.is_empty() {
         return fail(format!("no table {}", missing.join(", ")));
     }
     let (mut used, mut names) = (HashSet::new(), Names { tables: IndexMap::new(), columns: HashMap::new() });
-    for n in there.into_iter().filter(|n| only.is_empty() || only.contains(n)) {
+    for n in there.into_iter().filter(|n| only.is_empty() || only.iter().any(|o| is(n, o))) {
         let mut taken = HashSet::new();
         let columns = catalogue.columns(&n).into_iter().map(|c| (c.clone(), identifier(&c, &mut taken))).collect();
         names.columns.insert(n.clone(), columns);
-        let name = identifier(&n, &mut used);
-        if name != n {
-            source.no(format!("name of table {n}, now {name}"), 1);
-        }
+        let name = identifier(catalogue.place(&n).1, &mut used);
         names.tables.insert(n, name);
     }
     let tables = names.tables.iter().map(|(n, name)| {
@@ -214,11 +229,28 @@ pub fn dump<'s>(source: &'s Source, only: &[String], schema: Option<&str>, data:
             let name = &names.columns[n][&c.name];
             c.attrs.set("name", name.clone());
             if *name != c.name {
-                c.attrs.set("title", one_line(&c.name));
-                source.no("name of a column, kept as its title", 1);
+                c.set("sql-name", source.name(&c.name));
             }
         }
+        for condition in &t.checks {
+            let kept = condition.as_ref().is_some_and(|c| check::apply(dialect, &mut t.columns, c));
+            source.no("CHECK", usize::from(!kept));
+        }
         let mut keys = Attrs::new();
+        let (schema, own) = catalogue.place(n);
+        if own != name
+            && let Some(own) = source.name(own)
+        {
+            keys.set("sql-name", own);
+        }
+        // public is where a connection points when nothing else is said
+        if let Some(s) = schema.filter(|s| *s != "public") {
+            if identifier(s, &mut HashSet::new()) == s {
+                keys.set("schema", s);
+            } else {
+                source.no(format!("schema {s:?}, which is no identifier"), 1);
+            }
+        }
         if !t.primary_key.is_empty() {
             keys.set("primary-key", names.list(n, &t.primary_key));
         }
@@ -226,7 +258,8 @@ pub fn dump<'s>(source: &'s Source, only: &[String], schema: Option<&str>, data:
             keys.set("description", d);
         }
         let attrs = t.columns.iter().map(|c| c.attrs.clone()).collect();
-        let rows = Data { source, table: n.clone(), columns: t.columns, order: t.primary_key, dialect, data };
+        let rows =
+            Data { source, table: n.clone(), place: (schema.map(str::to_owned), own.to_owned()), columns: t.columns, order: t.primary_key, dialect, data };
         Ok(NewTable { name: name.clone(), columns: attrs, keys, lines: t.lines, rows: Box::new(rows) })
     });
     let tables = tables.collect::<Result<_>>()?;
@@ -237,6 +270,7 @@ pub fn dump<'s>(source: &'s Source, only: &[String], schema: Option<&str>, data:
 struct Data<'s> {
     source: &'s Source,
     table: String,
+    place: (Option<String>, String),
     columns: Vec<Column>,
     order: Vec<String>,
     dialect: &'static str,
@@ -254,7 +288,8 @@ impl Data<'_> {
         };
         let what = self.columns.iter().map(what).collect::<Result<Vec<_>>>()?.join(", ");
         // a bare name would be the text that is selected, and 10 would come before 2
-        let table = name(&self.table)?;
+        let schema = self.place.0.as_ref().map_or(Ok(String::new()), |s| Ok::<_, Fail>(name(s)? + "."))?;
+        let table = schema + &name(&self.place.1)?;
         let order = self.order.iter().map(|c| Ok(format!("{table}.{}", name(c)?))).collect::<Result<Vec<_>>>()?.join(", ");
         Ok(format!("select {what} from {table}{}{order}", if order.is_empty() { "" } else { " order by " }))
     }
@@ -284,6 +319,10 @@ impl Rows for Data<'_> {
         c.attrs.remove("unsigned");
         if typ != "string" {
             c.attrs.remove("enum");
+        }
+        let bounds = ["min", "max"].map(|k| c.attrs.remove(k));
+        if bounds.contains(&true) {
+            self.source.no("CHECK", 1);
         }
         c.keep_native(self.dialect);
         *attrs = c.attrs.clone();

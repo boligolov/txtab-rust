@@ -212,7 +212,7 @@ fn there_and_back() {
         let d = shop();
         let (out, err) = d.ok(&["dump", "sqlite:shop.db", "-o", file]);
         assert!(out.contains("2 tables, 6 records"));
-        for x in ["CHECK", "view", "index of another kind", "name of a column", "orders.odd: a value is no date (\"yesterday\")"] {
+        for x in ["CHECK", "view", "index of another kind", "orders.odd: a value is no date (\"yesterday\")"] {
             assert!(err.contains(x), "{x}\n{err}");
         }
         assert!(d.ok(&["verify", file]).0.contains("sha256 matches"));
@@ -242,13 +242,7 @@ fn dump_again_is_the_same() {
     d.ok(&["dump", "sqlite:shop.db", "-o", "a.txtab"]);
     d.ok(&["restore", "a.txtab", "sqlite:new.db"]);
     d.ok(&["dump", "sqlite:new.db", "-o", "b.txtab"]);
-    let lines = |f| {
-        d.read(f)
-            .lines()
-            .filter(|s| !s.starts_with("# meta-"))
-            .map(|s| s.replace(" title=\"First name\"", "").replace("id;First name", "id;First_name"))
-            .collect::<Vec<_>>()
-    };
+    let lines = |f| d.read(f).lines().filter(|s| !s.starts_with("# meta-")).map(str::to_owned).collect::<Vec<_>>();
     assert_eq!(lines("a.txtab"), lines("b.txtab"));
 }
 
@@ -355,4 +349,44 @@ fn a_password_is_not_shown() {
         assert!(code == 1 && !format!("{out}{err}").contains("secret"), "{out}{err}");
     }
     assert!(Path::new(&d.0).read_dir().unwrap().next().is_none());
+}
+
+#[test]
+fn names_actions_and_checks_come_back() {
+    let d = Dir::new();
+    d.sql(
+        "a.db",
+        "create table \"Order Items\" (\"Item No\" integer primary key, n integer check (n between 1 and 5), s varchar(9) check (length(s) >= 2 and s in ('ab', 'abc')),
+           up integer references \"Order Items\" on delete set null on update cascade, day date check (day >= '2026-01-01'), odd int check (odd % 2 = 1));
+         insert into \"Order Items\" values (1, 5, 'ab', null, 'later', 3), (2, 1, null, 1, null, 1);",
+    );
+    let (_, err) = d.ok(&["dump", "sqlite:a.db", "-o", "a.txtab"]);
+    assert!(err.contains("CHECK (2)"), "{err}"); // odd, and the one of a day that is no date
+    let doc = txtab::load(d.at("a.txtab")).unwrap();
+    assert!(doc.verified(), "{:?}", doc.diagnostics);
+    let t = doc.table("Order_Items").unwrap();
+    assert_eq!((t.keys.get("sql-name"), t.foreign_keys[0].on_update.as_deref()), (Some("Order Items"), Some("cascade")));
+    let get = |c: &str, k: &str| t.column(c).unwrap().attrs.get(k).map(str::to_owned);
+    let all = [("Item_No", "sql-name"), ("n", "min"), ("n", "max"), ("s", "len-min"), ("s", "enum"), ("day", "min")].map(|(c, k)| get(c, k));
+    assert_eq!(all, ["Item No", "1", "5", "2", "ab|abc"].map(|x| Some(x.to_owned())).into_iter().chain([None]).collect::<Vec<_>>()[..]);
+
+    d.ok(&["restore", "a.txtab", "sqlite:b.db"]);
+    let of = "select * from \"Order Items\" order by \"Item No\"";
+    assert_eq!(d.rows("b.db", of), d.rows("a.db", of));
+    let b = rusqlite::Connection::open(d.at("b.db")).unwrap();
+    assert!(b.execute("update \"Order Items\" set n = 6", []).is_err());
+}
+
+#[test]
+fn schemas() {
+    let d = Dir::new();
+    d.write(
+        "a.txtab",
+        "# texttables=1\n# table name=a schema=x sql-name=t\n# column name=i type=int\ni\n1\n\n# table name=b schema=y sql-name=t\n# column name=i type=int\ni\n2\n",
+    );
+    d.fails(&["ddl", "postgres", "a.txtab"], "ask for schemas");
+    let (sql, _) = d.ok(&["ddl", "postgres", "a.txtab", "--schemas", "--data"]);
+    for x in ["create schema if not exists \"x\";", "create table \"y\".\"t\" (", "insert into \"y\".\"t\" (\"i\") values\n(2);"] {
+        assert!(sql.contains(x), "{x}\n{sql}");
+    }
 }

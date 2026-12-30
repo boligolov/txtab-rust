@@ -70,6 +70,9 @@ struct Ddl {
     /// With INSERT statements for the data
     #[arg(long, conflicts_with = "section")]
     data: bool,
+    /// Each table in the schema= of the file, not where the connection points
+    #[arg(long)]
+    schemas: bool,
     #[arg(short, long)]
     output: Option<PathBuf>,
 }
@@ -90,9 +93,9 @@ struct Dump {
     /// Only this table; may repeat
     #[arg(short, long)]
     table: Vec<String>,
-    /// Of PostgreSQL; public when not given
+    /// Of PostgreSQL; public when not given; may repeat
     #[arg(long)]
-    schema: Option<String>,
+    schema: Vec<String>,
     /// The description only
     #[arg(long)]
     no_data: bool,
@@ -115,6 +118,9 @@ struct Restore {
     /// Also run the SQL that is written in the file
     #[arg(long)]
     run_sql: bool,
+    /// Each table in the schema= of the file, not where the connection points; makes the schemas that are not there
+    #[arg(long)]
+    schemas: bool,
     /// Also when a checksum differs or a check fails
     #[arg(long)]
     force: bool,
@@ -300,7 +306,8 @@ fn document(path: &Path, to: Option<&Path>, title: Option<String>) -> Result<u8>
 
 fn make_ddl(a: &Ddl) -> Result<u8> {
     let doc = opened(&a.file)?;
-    let script = ddl::script(&doc, &a.dialect).map_err(|e| at(&a.file, e))?;
+    let make = if a.schemas { ddl::script_in_schemas } else { ddl::script };
+    let script = make(&doc, &a.dialect).map_err(|e| at(&a.file, e))?;
     output(a.output.as_deref(), |out| {
         if a.data {
             return ddl::statements::<Fail>(&doc, &a.dialect, &script, |q| Ok(writeln!(out, "{q};")?))
@@ -330,7 +337,7 @@ fn make_dump(a: &Dump) -> Result<u8> {
     // the address may have a password: messages have only its beginning
     let kind = a.database.split(':').next().unwrap_or_default();
     let source = dump::Source::new(connect::connect(&a.database, false).map_err(|e| Fail(format!("{kind}: {e}")))?);
-    let counts = dump::dump(&source, &a.table, a.schema.as_deref(), !a.no_data).and_then(|mut d| {
+    let counts = dump::dump(&source, &a.table, &a.schema, !a.no_data).and_then(|mut d| {
         let lines: Vec<&str> = d.lines.iter().map(String::as_str).collect();
         Ok(txtab::write_file(path, &mut d.tables, &lines)?)
     });
@@ -376,7 +383,7 @@ fn make_restore(a: &Restore) -> Result<u8> {
         }
         return Ok(1);
     }
-    let made = connect::connect(&a.database, true).and_then(|mut db| restore::restore(&doc, &mut db)).map_err(|e| at(&a.file, e))?;
+    let made = connect::connect(&a.database, true).and_then(|mut db| restore::restore(&doc, &mut db, a.schemas)).map_err(|e| at(&a.file, e))?;
     let records: usize = made.counts.iter().map(|c| c.1).sum();
     let each: Vec<String> = made.counts.iter().map(|(n, c)| format!("{n} ({c})")).collect();
     say(&format!("{} tables, {records} records: {}", made.counts.len(), each.join(", ")))?;

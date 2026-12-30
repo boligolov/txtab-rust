@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use txtab::{IndexMap, ddl};
 
+use super::check;
 use super::{Catalogue, Column, ForeignKey, Found, Names, Source, base64, from_hex};
 use crate::error::Result;
 
@@ -69,6 +70,8 @@ struct Info {
     default: Option<String>,
     extra: String,
     about: Option<String>,
+    /// Of its texts.
+    collation: String,
 }
 
 struct Part {
@@ -95,6 +98,7 @@ pub struct MySql {
     /// By table and name.
     indexes: IndexMap<String, IndexMap<String, Vec<Part>>>,
     links: IndexMap<String, IndexMap<String, Vec<Link>>>,
+    checks: IndexMap<String, Vec<Option<Vec<check::Token>>>>,
 }
 
 pub fn read(s: &Source, dialect: &'static str) -> Result<MySql> {
@@ -106,8 +110,8 @@ pub fn read(s: &Source, dialect: &'static str) -> Result<MySql> {
     {
         s.no_of(what, &format!("select count(*) from information_schema.{table} where {column}_schema=database()"))?;
     }
-    s.no_of("CHECK", "select count(*) from information_schema.table_constraints where table_schema=database() and constraint_type='CHECK'")?;
-    let mut out = MySql { dialect, tables: IndexMap::new(), columns: IndexMap::new(), indexes: IndexMap::new(), links: IndexMap::new() };
+    let mut out =
+        MySql { dialect, tables: IndexMap::new(), columns: IndexMap::new(), indexes: IndexMap::new(), links: IndexMap::new(), checks: IndexMap::new() };
     for r in s.query(
         "select table_name, table_comment, create_options from information_schema.tables where table_schema=database() and table_type='BASE TABLE' order by 1",
     )? {
@@ -115,11 +119,11 @@ pub fn read(s: &Source, dialect: &'static str) -> Result<MySql> {
         out.tables.insert(r[0].clone().unwrap_or_default(), r[1].clone());
     }
     for r in s.query(
-        "select table_name, column_name, column_type, is_nullable, column_default, extra, column_comment from information_schema.columns
+        "select table_name, column_name, column_type, is_nullable, column_default, extra, column_comment, collation_name from information_schema.columns
          where table_schema=database() order by table_name, ordinal_position",
     )? {
         let get = |i: usize| r[i].clone().unwrap_or_default();
-        let c = Info { name: get(1), typ: get(2), nullable: get(3) != "NO", default: r[4].clone(), extra: get(5), about: r[6].clone() };
+        let c = Info { name: get(1), typ: get(2), nullable: get(3) != "NO", default: r[4].clone(), extra: get(5), about: r[6].clone(), collation: get(7) };
         out.columns.entry(get(0)).or_default().push(c);
     }
     let expression = if dialect == "mysql" { "expression" } else { "null" };
@@ -139,6 +143,22 @@ pub fn read(s: &Source, dialect: &'static str) -> Result<MySql> {
         let get = |i: usize| r[i].clone().unwrap_or_default();
         let l = Link { column: get(2), here: get(3) == "1", table: get(4), target: get(5), on_delete: get(6), on_update: get(7) };
         out.links.entry(get(0)).or_default().entry(get(1)).or_default().push(l);
+    }
+    // old servers have no such table, and no CHECK
+    if s.query("select 1 from information_schema.tables where table_schema='information_schema' and lower(table_name)='check_constraints'")?.is_empty() {
+        return Ok(out);
+    }
+    let checks = if dialect == "mysql" {
+        "select t.table_name, check_clause, t.enforced='YES' from information_schema.check_constraints c join information_schema.table_constraints t
+         on t.constraint_schema=c.constraint_schema and t.constraint_name=c.constraint_name and t.constraint_type='CHECK' where t.table_schema=database() order by 1, c.constraint_name"
+    } else {
+        "select table_name, check_clause, 1 from information_schema.check_constraints where constraint_schema=database() order by 1, constraint_name"
+    };
+    for r in s.query(checks)? {
+        let get = |i: usize| r[i].clone().unwrap_or_default();
+        // MySQL shows 'x' as \'x\'
+        let clause = if dialect == "mysql" { get(1).replace("\\'", "'") } else { get(1) };
+        out.checks.entry(get(0)).or_default().push(check::tokens(&clause).filter(|_| get(2) == "1"));
     }
     Ok(out)
 }
@@ -204,6 +224,7 @@ impl Catalogue for MySql {
             let (typ, unsigned, keep) = type_of(&i.typ);
             let mut c = Column::new(&i.name, &i.typ, &typ);
             let labels: Option<Vec<String>> = i.typ.starts_with("enum(").then(|| LABEL.captures_iter(&i.typ).map(|m| m[1].replace("''", "'")).collect());
+            c.exact = i.collation.is_empty() || i.collation.ends_with("_bin");
             c.flag("unsigned", unsigned);
             c.flag("required", !i.nullable && !primary_key.contains(&i.name));
             c.set("enum", s.labels(labels.as_ref()));
@@ -254,7 +275,8 @@ impl Catalogue for MySql {
                 target,
                 target_columns: l.iter().map(|x| x.target.clone()).collect(),
                 on_delete: &l[0].on_delete.to_lowercase().replace(' ', "-"),
-                on_update: !matches!(&l[0].on_update[..], "NO ACTION" | "RESTRICT"),
+                // here RESTRICT is another name of NO ACTION
+                on_update: &if l[0].on_update == "RESTRICT" { String::new() } else { l[0].on_update.to_lowercase().replace(' ', "-") },
             };
             lines.extend(names.foreign_key(s, table, &key));
         }
@@ -271,7 +293,13 @@ impl Catalogue for MySql {
                 s.no("index of another kind", 1);
             }
         }
-        Ok(Found { columns, primary_key, description: s.one_line(self.tables[table].as_deref()), lines })
+        Ok(Found {
+            columns,
+            primary_key,
+            description: s.one_line(self.tables[table].as_deref()),
+            lines,
+            checks: self.checks.get(table).cloned().unwrap_or_default(),
+        })
     }
 }
 

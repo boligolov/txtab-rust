@@ -24,8 +24,9 @@ fn sql() {
     each(&manifest("sql"), |e| {
         let path = suite("sql").join(e["id"].as_str().unwrap());
         let doc = txtab::load(&path).unwrap();
+        let script = if e["schemas"] == true { ddl::script_in_schemas } else { ddl::script };
         for db in &all {
-            let s = match ddl::script(&doc, db) {
+            let s = match script(&doc, db) {
                 Ok(_) if has(e, "refused", db) => return Err(format!("{db}: not refused")),
                 Err(_) if has(e, "refused", db) => continue,
                 s => s.map_err(|e| format!("{db}: {e}"))?,

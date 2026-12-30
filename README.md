@@ -54,9 +54,10 @@ Comments, notes, unknown lines and the quotes of other values stay. `rows=`, agg
 ## SQL
 
 ```rust
-let s = txtab::ddl::script(&doc, "postgres")?;       // CREATE TABLE, keys, indexes, comments
+let s = txtab::ddl::script(&doc, "postgres")?;       // CREATE TABLE, keys, checks, indexes, comments
 s.before; s.after;                                   // statements before and after the data
 s.notes;                                             // what the database cannot do
+let s = txtab::ddl::script_in_schemas(&doc, "postgres")?;       // each table in its schema=, not where the connection points
 let written = txtab::ddl::sql_for(&doc, "postgres-17", None)?;   // the SQL that is in the file
 ```
 

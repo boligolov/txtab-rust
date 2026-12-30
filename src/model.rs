@@ -166,6 +166,8 @@ pub struct Column {
     pub position: Option<usize>,
     /// With `parse-as` or `separator`: the values in core notation, one for each record.
     pub parsed: Vec<Option<Parsed>>,
+    /// Its constraints that make sense: `min`, `max`, `len-min`, `len-max`, `pattern`, as written.
+    pub limits: IndexMap<String, String>,
     /// `index=` of a table without a header row.
     pub(crate) index: Option<usize>,
 }
@@ -186,6 +188,8 @@ pub struct ForeignKey {
     pub target: Vec<String>,
     /// `cascade`, `set-null`…, when it is written.
     pub on_delete: Option<String>,
+    /// The same for a change of the key it refers to.
+    pub on_update: Option<String>,
 }
 
 /// A `# note` line.

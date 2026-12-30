@@ -341,18 +341,20 @@ pub(crate) fn apply(doc: &mut Doc, names: &[&'static str]) {
             t.columns[i].parsed = parsed(t, &Col::new(t, c, format.clone()), report);
             formats.push(format);
         }
+        let mut limits = Vec::new();
         let cols: Vec<Col> = t.columns.iter().zip(formats).map(|(c, f)| Col::new(t, c, f)).collect();
         if on("sizes") {
             sizes(t, report);
         }
         if on("constraints") {
-            for c in &cols {
-                constraints(t, c, report);
-            }
+            limits = cols.iter().map(|c| constraints(t, c, report)).collect();
         }
         if on("analytics") {
             orders(t, &cols, report);
             t.aggregates = aggregates(t, &cols, report);
+        }
+        for (c, limits) in t.columns.iter_mut().zip(limits) {
+            c.limits = limits;
         }
     }
     for (code, line, what) in found {
@@ -411,7 +413,8 @@ enum Limit {
     Pattern(Regex),
 }
 
-fn constraints(t: &Table, c: &Col, report: &mut Report) {
+/// Checks the constraints of a column; the result is those that make sense, as written.
+fn constraints(t: &Table, c: &Col, report: &mut Report) -> IndexMap<String, String> {
     let mut good: IndexMap<&str, Limit> = IndexMap::new();
     for (k, d) in &EXTENSIONS["constraints"].column {
         let Some(v) = c.c.attrs.get(k) else { continue };
@@ -439,6 +442,7 @@ fn constraints(t: &Table, c: &Col, report: &mut Report) {
             None => report(d.invalid.as_deref().unwrap_or("constraint-invalid"), c.c.line, format!("{k}, {}", c.c.label())),
         }
     }
+    let written = good.keys().filter_map(|k| Some(((*k).to_owned(), c.c.attrs.get(k)?.to_owned()))).collect();
     for (k, limit) in good {
         let keeps = |x: &str| match &limit {
             Limit::Bound(bound) => matches!(c.read(x), Read::Value(v) if if k == "min" { v >= *bound } else { v <= *bound }),
@@ -450,6 +454,7 @@ fn constraints(t: &Table, c: &Col, report: &mut Report) {
             report("constraint-violation", c.c.line, format!("{k}, {} has {x:?}", c.c.label()));
         }
     }
+    written
 }
 
 fn orders(t: &Table, cols: &[Col], report: &mut Report) {

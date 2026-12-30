@@ -26,11 +26,11 @@ pub struct Restored {
     pub notes: Vec<String>,
 }
 
-/// Makes the tables of `doc` in `db`. The SQL written in the file runs too: ask for it before, see [`own_sql`].
+/// Makes the tables of `doc` in `db`; with `schemas` each in its schema. The SQL written in the file runs too: ask for it before, see [`own_sql`].
 ///
 /// A failure leaves the database as it was, but for MySQL and MariaDB, which cannot take back a CREATE TABLE.
-pub fn restore(doc: &Doc, db: &mut Database) -> Result<Restored> {
-    let script = ddl::script(doc, db.dialect)?;
+pub fn restore(doc: &Doc, db: &mut Database, schemas: bool) -> Result<Restored> {
+    let script = if schemas { ddl::script_in_schemas } else { ddl::script }(doc, db.dialect)?;
     let mut done = false;
     db.begin()?;
     match fill(doc, db, &script, &mut done).and_then(|counts| db.commit().map(|()| counts)) {
@@ -53,7 +53,7 @@ fn fill(doc: &Doc, db: &mut Database, script: &ddl::Script, done: &mut bool) -> 
     let mut counts = Vec::new();
     for n in &script.order {
         let expected = doc.table(n).map_or(0, |t| t.records.len());
-        let count = db.one(&format!("select count(*) from {}", ddl::quote(dialect, n)?))?.and_then(|c| c.parse().ok()).unwrap_or(0);
+        let count = db.one(&format!("select count(*) from {}", ddl::full_name(doc, dialect, script, n)?))?.and_then(|c| c.parse().ok()).unwrap_or(0);
         if count != expected {
             return fail(format!("{n} has {count} records instead of {expected}"));
         }

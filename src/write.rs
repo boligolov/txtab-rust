@@ -212,9 +212,10 @@ fn look(t: &mut NewTable) -> Result<(usize, Vec<Plan>)> {
 }
 
 /// Attributes of a column line in the order they are written; the others follow as they are given.
-const ORDER: [&str; 15] = [
+const ORDER: [&str; 16] = [
     "name",
     "title",
+    "sql-name",
     "type",
     "unsigned",
     "required",

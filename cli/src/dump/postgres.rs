@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use txtab::{IndexMap, ddl};
 
+use super::check;
 use super::{Catalogue, Column, ForeignKey, Found, Names, Source};
 use crate::error::{Result, fail, one_line};
 
@@ -70,7 +71,9 @@ struct Constraint {
     target: String,
     target_columns: Vec<String>,
     on_delete: &'static str,
-    on_update: bool,
+    on_update: &'static str,
+    /// Of a CHECK.
+    condition: Option<Vec<check::Token>>,
 }
 
 struct Index {
@@ -81,6 +84,8 @@ struct Index {
 }
 
 struct Table {
+    schema: String,
+    name: String,
     oid: String,
     partitioned: bool,
     about: Option<String>,
@@ -88,6 +93,7 @@ struct Table {
 
 #[derive(Default)]
 pub struct Postgres {
+    /// By name; with several schemas, by both names.
     tables: IndexMap<String, Table>,
     /// By the oid of the table, and the number of the column in it.
     attributes: HashMap<String, IndexMap<String, Attribute>>,
@@ -102,29 +108,54 @@ fn numbers(v: Option<&String>) -> Vec<String> {
     v.map(|v| v.split(['{', '}', ',', ' ']).filter(|s| !s.is_empty()).map(str::to_owned).collect()).unwrap_or_default()
 }
 
-pub fn read(s: &Source, schema: &str, lines: &mut Vec<String>) -> Result<Postgres> {
+/// What happens to a foreign key.
+fn act(code: &str) -> &'static str {
+    match code {
+        "r" => "restrict",
+        "c" => "cascade",
+        "n" => "set-null",
+        "d" => "set-default",
+        _ => "",
+    }
+}
+
+/// Without schemas: public.
+pub fn read(s: &Source, schemas: &[String], lines: &mut Vec<String>) -> Result<Postgres> {
     let (quote, text) = (|n: &str| ddl::quote(DIALECT, n), |t: &str| ddl::text(DIALECT, t));
     s.execute("begin isolation level repeatable read, read only")?;
-    let path = format!("search_path={}", quote(schema)?);
+    let public = ["public".to_owned()];
+    let schemas = if schemas.is_empty() { &public } else { schemas };
+    let path = schemas.iter().map(|n| quote(n)).collect::<std::result::Result<Vec<_>, _>>()?.join(",");
+    let path = format!("search_path={path}");
     for set in ["timezone='UTC'", "datestyle='ISO'", "intervalstyle='iso_8601'", "extra_float_digits=1", "bytea_output='hex'", &path] {
         s.execute(&format!("set local {set}"))?;
     }
-    let ns = format!("(select oid from pg_namespace where nspname={})", text(schema)?);
-    if s.query(&ns[1..ns.len() - 1])?.is_empty() {
-        return fail(format!("no schema {schema}"));
+    let mut found = Vec::new();
+    for n in schemas {
+        let Some(oid) = s.query(&format!("select oid from pg_namespace where nspname={}", text(n)?))?.into_iter().find_map(|mut r| r.remove(0)) else {
+            return fail(format!("no schema {n}"));
+        };
+        found.push(oid);
     }
+    let ns = format!("({})", found.join(","));
     let own = |x: &str| format!("not exists(select 1 from pg_depend d where d.objid={x}.oid and d.deptype='e')");
     for (what, kind) in [("view", "v"), ("materialized view", "m"), ("foreign table", "f")] {
-        s.no_of(what, &format!("select count(*) from pg_class where relkind='{kind}' and relnamespace={ns}"))?;
+        s.no_of(what, &format!("select count(*) from pg_class where relkind='{kind}' and relnamespace in {ns}"))?;
     }
-    s.no_of("trigger", &format!("select count(*) from pg_trigger t join pg_class c on c.oid=tgrelid where not tgisinternal and relnamespace={ns}"))?;
-    s.no_of("function", &format!("select count(*) from pg_proc p where pronamespace={ns} and {}", own("p")))?;
-    s.no_of("row security policy", &format!("select count(*) from pg_policy join pg_class c on c.oid=polrelid where relnamespace={ns}"))?;
+    // a type that another one hides is written with its schema
+    let hidden = format!(
+        "select distinct nspname from pg_type t join pg_namespace n on n.oid=typnamespace where typtype in ('e','d') and typnamespace in {ns} and not pg_type_is_visible(t.oid) and {} order by 1",
+        own("t")
+    );
+    let hidden = s.query(&hidden)?;
+    s.no_of("trigger", &format!("select count(*) from pg_trigger t join pg_class c on c.oid=tgrelid where not tgisinternal and relnamespace in {ns}"))?;
+    s.no_of("function", &format!("select count(*) from pg_proc p where pronamespace in {ns} and {}", own("p")))?;
+    s.no_of("row security policy", &format!("select count(*) from pg_policy join pg_class c on c.oid=polrelid where relnamespace in {ns}"))?;
     s.no_of(
         "table in another schema",
         &format!(
             "select count(*) from pg_class c join pg_namespace n on n.oid=relnamespace where relkind in ('r','p') and not relispartition
-             and nspname not in ('pg_catalog','information_schema') and nspname !~ '^pg_' and n.oid<>{ns}"
+             and nspname not in ('pg_catalog','information_schema') and nspname !~ '^pg_' and n.oid not in {ns}"
         ),
     )?;
 
@@ -137,7 +168,10 @@ pub fn read(s: &Source, schema: &str, lines: &mut Vec<String>) -> Result<Postgre
     for r in s.query("select extname from pg_extension where extname<>'plpgsql' order by 1")? {
         lines.push(format!("sql-pre-data postgres CREATE EXTENSION IF NOT EXISTS {}", quote(r[0].as_deref().unwrap_or_default())?));
     }
-    let own = format!("typnamespace={ns} and {}", own("t"));
+    for r in hidden {
+        lines.push(format!("sql-pre-data postgres CREATE SCHEMA IF NOT EXISTS {}", quote(r[0].as_deref().unwrap_or_default())?));
+    }
+    let own = format!("typnamespace in {ns} and {}", own("t"));
     for r in s.query(&format!("select t.oid::regtype::text from pg_type t where typtype='e' and {own} order by 1"))? {
         let n = r[0].as_deref().unwrap_or_default();
         let labels = out.labels.get(n).into_iter().flatten().map(|x| text(x)).collect::<std::result::Result<Vec<_>, _>>()?;
@@ -158,15 +192,18 @@ pub fn read(s: &Source, schema: &str, lines: &mut Vec<String>) -> Result<Postgre
     }
 
     for r in s.query(&format!(
-        "select relname::text, c.oid, relkind::text, obj_description(c.oid,'pg_class') from pg_class c where relkind in ('r','p') and not relispartition
-         and relnamespace={ns} and not exists(select 1 from pg_depend d where d.objid=c.oid and d.deptype='e') order by relname"
+        "select relname::text, c.oid, relkind::text, obj_description(c.oid,'pg_class'), relnamespace from pg_class c where relkind in ('r','p') and not relispartition
+         and relnamespace in {ns} and not exists(select 1 from pg_depend d where d.objid=c.oid and d.deptype='e') order by array_position(array[{}]::oid[], relnamespace), relname",
+        found.join(",")
     ))? {
-        let Ok::<[_; 4], _>([Some(name), Some(oid), kind, about]) = r.try_into() else { continue };
-        out.tables.insert(name, Table { oid, partitioned: kind.as_deref() == Some("p"), about });
+        let Ok::<[_; 5], _>([Some(name), Some(oid), kind, about, Some(at)]) = r.try_into() else { continue };
+        let schema = schemas[found.iter().position(|o| *o == at).unwrap_or(0)].clone();
+        let key = if schemas.len() > 1 { format!("{}.{}", quote(&schema)?, quote(&name)?) } else { name.clone() };
+        out.tables.insert(key, Table { schema, name, oid, partitioned: kind.as_deref() == Some("p"), about });
     }
     for r in s.query(&format!(
         "select attrelid, attnum, attname::text, format_type(atttypid,atttypmod), attnotnull, pg_get_expr(adbin,adrelid), attidentity::text, attgenerated::text,
-         col_description(attrelid,attnum) from pg_attribute join pg_class c on c.oid=attrelid and relkind in ('r','p') and relnamespace={ns}
+         col_description(attrelid,attnum) from pg_attribute join pg_class c on c.oid=attrelid and relkind in ('r','p') and relnamespace in {ns}
          left join pg_attrdef on adrelid=attrelid and adnum=attnum where attnum>0 and not attisdropped order by attrelid, attnum"
     ))? {
         let get = |i: usize| r[i].clone().unwrap_or_default();
@@ -187,7 +224,8 @@ pub fn read(s: &Source, schema: &str, lines: &mut Vec<String>) -> Result<Postgre
         numbers(columns).iter().filter_map(|n| Some(known?.get(n)?.name.clone())).collect()
     };
     for r in s.query(
-        "select conrelid, contype::text, conkey::text, confrelid, confkey::text, confdeltype::text, confupdtype::text from pg_constraint
+        "select conrelid, contype::text, conkey::text, confrelid, confkey::text, confdeltype::text, confupdtype::text,
+         case when contype='c' then pg_get_constraintdef(oid) end from pg_constraint
          where contype in ('p','f','c','x') and conrelid<>0 order by conrelid, contype, pg_constraint.conkey, confrelid::regclass::text, pg_constraint.confkey",
     )? {
         let get = |i: usize| r[i].as_deref().unwrap_or_default();
@@ -196,14 +234,9 @@ pub fn read(s: &Source, schema: &str, lines: &mut Vec<String>) -> Result<Postgre
             columns: named(get(0), r[2].as_ref()),
             target: by_oid.get(get(3)).copied().unwrap_or_default().to_owned(),
             target_columns: named(get(3), r[4].as_ref()),
-            on_delete: match get(5) {
-                "r" => "restrict",
-                "c" => "cascade",
-                "n" => "set-null",
-                "d" => "set-default",
-                _ => "",
-            },
-            on_update: get(6) != "a",
+            on_delete: act(get(5)),
+            on_update: act(get(6)),
+            condition: get(7).strip_prefix("CHECK ").and_then(check::tokens),
         };
         out.constraints.entry(get(0).to_owned()).or_default().push(c);
     }
@@ -251,12 +284,17 @@ impl Catalogue for Postgres {
         self.tables.keys().cloned().collect()
     }
 
+    fn place<'a>(&'a self, table: &'a str) -> (Option<&'a str>, &'a str) {
+        let t = &self.tables[table];
+        (Some(&t.schema), &t.name)
+    }
+
     fn columns(&self, table: &str) -> Vec<String> {
         self.attributes.get(&self.tables[table].oid).into_iter().flat_map(|a| a.values()).map(|a| a.name.clone()).collect()
     }
 
     fn table(&self, s: &Source, names: &Names, table: &str) -> Result<Found> {
-        let Table { oid, partitioned, about } = &self.tables[table];
+        let Table { oid, partitioned, about, .. } = &self.tables[table];
         let constraints = self.constraints.get(oid).map_or(&[][..], |c| c);
         let primary_key = constraints.iter().find(|c| c.kind == "p").map(|c| c.columns.clone()).unwrap_or_default();
         s.no("partitioning of a table", usize::from(*partitioned));
@@ -292,10 +330,10 @@ impl Catalogue for Postgres {
             }
             columns.push(c);
         }
-        let mut lines = Vec::new();
+        let (mut lines, mut checks) = (Vec::new(), Vec::new());
         for c in constraints {
             match &c.kind[..] {
-                "c" => s.no("CHECK", 1),
+                "c" => checks.push(c.condition.clone()),
                 "x" => s.no("EXCLUDE", 1),
                 "f" => {
                     let key = ForeignKey {
@@ -317,7 +355,7 @@ impl Catalogue for Postgres {
                 s.no(if i.unique { "unique index on a part of the records or an expression" } else { "index of another kind" }, 1);
             }
         }
-        Ok(Found { columns, primary_key, description: s.one_line(about.as_deref()), lines })
+        Ok(Found { columns, primary_key, description: s.one_line(about.as_deref()), lines, checks })
     }
 }
 

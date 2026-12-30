@@ -152,13 +152,20 @@ fn table(t: &Table, want: &Value) -> Check {
             "links" => json!(t.links),
             "foreign_keys" => {
                 let sorted = |v: &Value| {
-                    let mut all: Vec<String> =
-                        v.as_array().unwrap().iter().map(|f| format!("{} {} {} {}", f["columns"], f["table"], f["target"], f["on_delete"])).collect();
+                    let mut all: Vec<String> = v
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|f| format!("{} {} {} {} {}", f["columns"], f["table"], f["target"], f["on_delete"], f["on_update"]))
+                        .collect();
                     all.sort();
                     json!(all)
                 };
                 want = sorted(&want);
-                let all = t.foreign_keys.iter().map(|f| json!({"columns": f.columns, "table": f.table, "target": f.target, "on_delete": f.on_delete}));
+                let all = t
+                    .foreign_keys
+                    .iter()
+                    .map(|f| json!({"columns": f.columns, "table": f.table, "target": f.target, "on_delete": f.on_delete, "on_update": f.on_update}));
                 sorted(&all.collect())
             }
             _ => return Err(format!("the runner does not check {k}")),

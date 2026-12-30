@@ -268,6 +268,7 @@ struct ForeignKeyLine {
     columns: Option<Vec<String>>,
     references: Option<String>,
     on_delete: Option<String>,
+    on_update: Option<String>,
 }
 
 struct Label {
@@ -567,6 +568,7 @@ impl Reading<'_> {
                     columns: a.get("columns").map(list),
                     references: own("references"),
                     on_delete: own("on-delete"),
+                    on_update: own("on-update"),
                 });
             }
             "unique" | "index" => {
@@ -974,18 +976,18 @@ fn resolve_keys(doc: &mut Doc, blocks: &[Block]) {
             if let Some(r) = c.attrs.get("references") {
                 match c.name() {
                     None => warn("references-unresolved", c.line, r.to_owned()),
-                    Some(n) => keys.push((vec![n.to_owned()], r, None, c.line)),
+                    Some(n) => keys.push((vec![n.to_owned()], r, (None, None), c.line)),
                 }
             }
         }
         for f in &block.foreign_keys {
             match (&f.columns, &f.references) {
-                (Some(c), Some(r)) => keys.push((c.clone(), r.as_str(), f.on_delete.clone(), f.line)),
+                (Some(c), Some(r)) => keys.push((c.clone(), r.as_str(), (f.on_delete.clone(), f.on_update.clone()), f.line)),
                 _ => warn("references-unresolved", f.line, String::new()),
             }
         }
         let mut foreign_keys = Vec::new();
-        for (columns, references, on_delete, line) in keys {
+        for (columns, references, (on_delete, on_update), line) in keys {
             let (name, target) = references.split_once('.').map_or((references, None), |(t, c)| (t, Some(list(c))));
             let to = doc.table(name);
             let target = target.or_else(|| to.map(|t| t.primary_key.clone())).unwrap_or_default();
@@ -993,7 +995,7 @@ fn resolve_keys(doc: &mut Doc, blocks: &[Block]) {
                 warn("references-unresolved", line, name.to_owned());
                 continue;
             }
-            foreign_keys.push(crate::model::ForeignKey { columns, table: name.to_owned(), target, on_delete });
+            foreign_keys.push(crate::model::ForeignKey { columns, table: name.to_owned(), target, on_delete, on_update });
         }
         let t = &mut doc.tables[i];
         (t.labels, t.unique, t.index, t.set_lines, t.foreign_keys) = (labels, unique, index, set_lines, foreign_keys);
