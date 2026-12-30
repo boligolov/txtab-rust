@@ -19,7 +19,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::attrs::Attrs;
-use crate::model::{Doc, Sql, SqlSource, Table};
+use crate::model::{Doc, Record, Sql, SqlSource, Table};
 use crate::parse::{BOM, unescape};
 use crate::types::{Type, base64, date_of, elements, seconds};
 use crate::vocab::regex;
@@ -103,6 +103,7 @@ struct Identity {
     only_primary_key: bool,
     types: Map<String>,
     before: Vec<String>,
+    before_data: Vec<String>,
     after_data: Vec<String>,
     key: Option<String>,
     note: Option<String>,
@@ -164,6 +165,16 @@ pub fn dialects() -> impl Iterator<Item = &'static str> {
 /// What is reported for every script of a dialect.
 pub fn warnings(dialect: &str) -> &'static [String] {
     RULES.get(base_of(dialect)).map_or(&[], |r| &r.warnings)
+}
+
+/// A name in quotes.
+pub fn quote(dialect: &str, name: &str) -> Result<String> {
+    RULES.get(base_of(dialect)).map_or_else(|| refuse(format!("no rules for {dialect}")), |r| r.quote(name))
+}
+
+/// A text as a literal.
+pub fn text(dialect: &str, s: &str) -> Result<String> {
+    RULES.get(base_of(dialect)).map_or_else(|| refuse(format!("no rules for {dialect}")), |r| Ok(r.text(s)))
 }
 
 fn base_of(dialect: &str) -> &str {
@@ -246,6 +257,100 @@ fn fill(template: &str, values: &[(&str, &str)]) -> String {
     static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([a-z_]+)\}").expect("a regular expression"));
     let value = |m: &Captures| values.iter().find(|(k, _)| *k == &m[1]).map_or_else(|| m[0].to_owned(), |(_, v)| (*v).to_owned());
     PLACE.replace_all(template, value).into_owned()
+}
+
+/// Records, and bytes, of one INSERT.
+const ROWS: usize = 500;
+const SIZE: usize = 500_000;
+
+/// All the SQL that makes the tables and fills them, in the order to run it. `each` gets one statement at a time, without
+/// the semicolon; it may be a script of the file, with several statements.
+pub fn statements<E: From<DdlError>>(
+    doc: &Doc,
+    dialect: &str,
+    script: &Script,
+    mut each: impl FnMut(&str) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
+    let db = base_of(dialect);
+    let Some(rules) = RULES.get(db) else { return Err(DdlError(format!("no rules for {dialect}")).into()) };
+    if matches!(db, "mysql" | "mariadb") {
+        // moments are written in UTC without saying so; a 0 stays a 0 in a numbered column; 0000-00-00 comes back as it was
+        each("set time_zone = '+00:00'")?;
+        each("set sql_mode = 'STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'")?;
+    }
+    script.before.iter().try_for_each(|q| each(q))?;
+    for n in &script.order {
+        let Some(t) = doc.table(n) else { continue };
+        if !t.read {
+            return Err(DdlError(format!("{n}: the data in {} cannot be read", t.reference.as_deref().unwrap_or_default())).into());
+        }
+        if t.records.is_empty() {
+            continue;
+        }
+        let columns: Vec<Col> = table(t, n).columns.into_iter().filter(|c| c.position < t.width.unwrap_or(0)).collect();
+        let name = rules.quote(n)?;
+        let numbered = columns.iter().any(|c| c.identity);
+        let own = |all: &'static [String]| {
+            all.iter().filter(move |q| numbered && q.contains("identity_insert")).map(|q| fill(q, &[("table", &name)])).collect::<Vec<_>>()
+        };
+        own(&rules.identity.before_data).iter().try_for_each(|q| each(q))?;
+        let names = rules.quote_all(&columns.iter().map(|c| c.name.clone()).collect::<Vec<_>>())?;
+        let head = format!("insert into {name} ({names}) values\n");
+        let groups = if rules.keys.foreign_key == "in_table, target first" { levels(t) } else { vec![t.records.iter().collect()] };
+        for group in groups {
+            let (mut sql, mut count) = (head.clone(), 0);
+            for r in group {
+                let mut row = String::from("(");
+                for (i, c) in columns.iter().enumerate() {
+                    row += if i > 0 { ", " } else { "" };
+                    match &r[c.position] {
+                        Some(v) => row += &rules.value(v, c, c.typ, db)?,
+                        None => row += "NULL",
+                    }
+                }
+                row.push(')');
+                if count == ROWS || count > 0 && sql.len() + row.len() > SIZE {
+                    each(&sql)?;
+                    (sql, count) = (head.clone(), 0);
+                }
+                sql += if count > 0 { ",\n" } else { "" };
+                sql += &row;
+                count += 1;
+            }
+            each(&sql)?;
+        }
+        own(&rules.identity.after_data).iter().try_for_each(|q| each(q))?;
+    }
+    script.after.iter().try_for_each(|q| each(q))
+}
+
+/// The records in groups: those that refer to records of the same table come in a later group than these.
+fn levels(t: &Table) -> Vec<Vec<&Record>> {
+    let own = t.foreign_keys.iter().filter(|f| Some(&f.table) == t.name.as_ref());
+    let links: Vec<(Vec<usize>, Vec<usize>)> = own.filter_map(|f| Some((t.positions(&f.columns)?, t.positions(&f.target)?))).collect();
+    fn key<'r>(r: &'r Record, at: &[usize]) -> Vec<Option<&'r str>> {
+        at.iter().map(|p| r[*p].as_deref()).collect()
+    }
+    let (mut left, mut out): (Vec<&Record>, Vec<_>) = (t.records.iter().collect(), Vec::new());
+    while !links.is_empty() && !left.is_empty() {
+        let there: Vec<HashSet<_>> = links.iter().map(|(_, b)| left.iter().map(|r| key(r, b)).collect()).collect();
+        let waits = |r: &&Record| {
+            links.iter().zip(&there).any(|((a, _), there)| {
+                let k = key(r, a);
+                !k.contains(&None) && there.contains(&k)
+            })
+        };
+        let (later, ready): (Vec<_>, Vec<_>) = left.iter().copied().partition(waits);
+        if ready.is_empty() {
+            break; // a circle: the database will say so
+        }
+        out.push(ready);
+        left = later;
+    }
+    if !left.is_empty() {
+        out.push(left);
+    }
+    out
 }
 
 fn matches_whole(pattern: Option<&String>, s: &str) -> bool {

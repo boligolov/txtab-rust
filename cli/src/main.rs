@@ -1,0 +1,417 @@
+//! The `txtab` command line: verify, peek, doc, ddl, dump, restore, describe, sum.
+
+mod connect;
+mod dump;
+mod error;
+mod restore;
+mod sums;
+
+use std::collections::HashSet;
+use std::io::{self, BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use txtab::{Doc, ddl};
+
+use error::{Fail, Result, fail};
+use sums::{Algorithm, base};
+
+/// Tools for Text Tables (.txtab), CSV that describes itself.
+#[derive(Parser)]
+#[command(name = "txtab", version = concat!(env!("CARGO_PKG_VERSION"), " (Text Tables 1)"))]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Check files, their data and the checksum files next to them
+    Verify {
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
+    /// Print the description without the data
+    Peek { file: PathBuf },
+    /// Write the description as a page of Markdown
+    Doc {
+        file: PathBuf,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Print the SQL that makes the tables; what the database cannot do goes to stderr
+    Ddl(Ddl),
+    /// Write the tables of a database, with their description and data, into a file
+    Dump(Dump),
+    /// Make the tables of a file in a database and fill them; never drops or changes a table
+    Restore(Restore),
+    /// Write a .txtab that describes a CSV file next to it
+    Describe(Describe),
+    /// Write a checksum file for a file and those it refers to
+    Sum {
+        file: PathBuf,
+        /// sha256 when not given; may repeat
+        #[arg(short, long)]
+        algorithm: Vec<Algorithm>,
+    },
+}
+
+#[derive(Args)]
+struct Ddl {
+    /// postgres, mysql, mariadb, mssql, oracle, clickhouse, duckdb, sqlite; a version may follow: postgres-17
+    dialect: String,
+    file: PathBuf,
+    /// Only what comes before or after the data
+    #[arg(long)]
+    section: Option<Section>,
+    /// With INSERT statements for the data
+    #[arg(long, conflicts_with = "section")]
+    data: bool,
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, ValueEnum)]
+enum Section {
+    PreData,
+    PostData,
+}
+
+#[derive(Args)]
+struct Dump {
+    /// sqlite:shop.db, postgres://user@host/shop, mysql://user@host/shop or mariadb://user@host/shop
+    database: String,
+    /// A .txtab, or a .txtab.zip
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Only this table; may repeat
+    #[arg(short, long)]
+    table: Vec<String>,
+    /// Of PostgreSQL; public when not given
+    #[arg(long)]
+    schema: Option<String>,
+    /// The description only
+    #[arg(long)]
+    no_data: bool,
+    /// Replace the file if it is there
+    #[arg(long)]
+    force: bool,
+    /// Of the checksum file: sha256 when not given; may repeat
+    #[arg(short, long)]
+    algorithm: Vec<Algorithm>,
+    /// No checksum file
+    #[arg(long, conflicts_with = "algorithm")]
+    no_sum: bool,
+}
+
+#[derive(Args)]
+struct Restore {
+    file: PathBuf,
+    /// sqlite:shop.db, postgres://user@host/shop, mysql://user@host/shop or mariadb://user@host/shop
+    database: String,
+    /// Also run the SQL that is written in the file
+    #[arg(long)]
+    run_sql: bool,
+    /// Also when a checksum differs or a check fails
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Args)]
+struct Describe {
+    file: PathBuf,
+    /// - is the screen; the name of the file with .txtab when not given
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// utf-8 when not given
+    #[arg(long)]
+    encoding: Option<String>,
+    /// A character, or comma, tab, semicolon, pipe; guessed when not given
+    #[arg(long)]
+    delim: Option<String>,
+    /// Replace the file if it is there
+    #[arg(long)]
+    force: bool,
+}
+
+fn main() -> ExitCode {
+    let done = match Cli::parse().command {
+        Command::Verify { files } => verify(&files),
+        Command::Peek { file } => peek(&file),
+        Command::Doc { file, output, title } => document(&file, output.as_deref(), title),
+        Command::Ddl(a) => make_ddl(&a),
+        Command::Dump(a) => make_dump(&a),
+        Command::Restore(a) => make_restore(&a),
+        Command::Describe(a) => describe(&a),
+        Command::Sum { file, algorithm } => sum(&file, &algorithm),
+    };
+    match done {
+        Ok(code) => ExitCode::from(code),
+        Err(e) if e.0.is_empty() => ExitCode::SUCCESS, // the reader of the output went away
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Prints to the screen. A reader that has seen enough, such as `head`, ends the program quietly.
+fn screen(write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+    struct Out {
+        to: BufWriter<io::StdoutLock<'static>>,
+        gone: bool,
+    }
+    impl Out {
+        fn note<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
+            self.gone |= r.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::BrokenPipe);
+            r
+        }
+    }
+    impl Write for Out {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            let r = self.to.write(b);
+            self.note(r)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            let r = self.to.flush();
+            self.note(r)
+        }
+    }
+    let mut out = Out { to: BufWriter::new(io::stdout().lock()), gone: false };
+    let done = write(&mut out).and_then(|()| Ok(out.flush()?));
+    if out.gone { fail("") } else { done }
+}
+
+fn say(line: &str) -> Result<()> {
+    screen(|out| Ok(writeln!(out, "{line}")?))
+}
+
+/// To a file, which is written when all of it is there, or to the screen.
+fn output(path: Option<&Path>, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+    let Some(path) = path else { return screen(write) };
+    let mut all = Vec::new();
+    write(&mut all)?;
+    std::fs::write(path, all).map_err(|e| at(path, e))
+}
+
+fn at(path: &Path, e: impl std::fmt::Display) -> Fail {
+    Fail(format!("{}: {e}", path.display()))
+}
+
+/// The file, if it can be read to its end.
+fn opened(path: &Path) -> Result<Doc> {
+    let doc = txtab::load(path).map_err(|e| at(path, e))?;
+    match &doc.error {
+        Some(e) => Err(at(path, e)),
+        None if !doc.recognized => Err(at(path, "not a Text Tables file")),
+        None => Ok(doc),
+    }
+}
+
+fn tell(notes: &[String]) {
+    let mut told = HashSet::new();
+    for n in notes.iter().filter(|n| told.insert(*n)) {
+        eprintln!("note: {n}");
+    }
+}
+
+fn algorithms(asked: &[Algorithm]) -> Vec<Algorithm> {
+    if asked.is_empty() {
+        return vec![Algorithm::Sha256];
+    }
+    let mut out = Vec::new();
+    for a in asked {
+        if !out.contains(a) {
+            out.push(*a);
+        }
+    }
+    out
+}
+
+fn verify(files: &[PathBuf]) -> Result<u8> {
+    let mut worst = 0;
+    for path in files {
+        let name = path.display();
+        let doc = match txtab::load(path) {
+            Ok(doc) => doc,
+            Err(e) => {
+                eprintln!("{name}: {e}");
+                worst = 2;
+                continue;
+            }
+        };
+        if !doc.recognized && doc.error.is_none() {
+            say(&format!("{name}: not a Text Tables file"))?;
+            worst = 2;
+            continue;
+        }
+        let mut diagnostics: Vec<_> = doc.diagnostics.iter().collect();
+        diagnostics.sort_by_key(|d| d.line);
+        for d in diagnostics {
+            let line = if d.line > 0 { format!(":{}", d.line) } else { String::new() };
+            say(&format!("{name}{line}: {} {}: {}", if d.fails_verify() { "FAIL" } else { "WARN" }, d.code, d.message()))?;
+        }
+        let (found, problems) = if doc.ok() { sums::check(path, &doc) } else { Default::default() };
+        for p in &problems {
+            say(&format!("{name}: FAIL {p}"))?;
+        }
+        if !doc.verified() || !problems.is_empty() {
+            say(&format!("{name}: FAIL"))?;
+            worst = worst.max(1);
+            continue;
+        }
+        let table = |t: &txtab::Table| if t.read { format!("{} ({} records)", t.label(), t.records.len()) } else { format!("{} (data not read)", t.label()) };
+        let tables = if doc.tables.is_empty() { "no tables".to_owned() } else { doc.tables.iter().map(table).collect::<Vec<_>>().join(", ") };
+        say(&format!("{name}: ok: {tables}{}", found.iter().map(|f| format!("; {f} matches")).collect::<String>()))?;
+    }
+    Ok(worst)
+}
+
+fn peek(path: &Path) -> Result<u8> {
+    let told = std::fs::read(path).map(txtab::peek);
+    match told {
+        Ok(Ok(Some(text))) => {
+            screen(|out| Ok(out.write_all(text.as_bytes())?))?;
+            Ok(0)
+        }
+        Ok(Err(e)) => Err(at(path, e)),
+        Ok(Ok(None)) => {
+            eprintln!("{}: not a Text Tables file", path.display());
+            Ok(2)
+        }
+        Err(e) => {
+            eprintln!("{}: {e}", path.display());
+            Ok(2)
+        }
+    }
+}
+
+fn document(path: &Path, to: Option<&Path>, title: Option<String>) -> Result<u8> {
+    let doc = opened(path)?;
+    let name = base(path);
+    let name = name.strip_suffix(".zip").unwrap_or(&name);
+    let title = title.unwrap_or_else(|| name.strip_suffix(".txtab").unwrap_or(name).to_owned());
+    output(to, |out| Ok(out.write_all(txtab::markdown(&doc, &title).as_bytes())?))?;
+    Ok(0)
+}
+
+fn make_ddl(a: &Ddl) -> Result<u8> {
+    let doc = opened(&a.file)?;
+    let script = ddl::script(&doc, &a.dialect).map_err(|e| at(&a.file, e))?;
+    output(a.output.as_deref(), |out| {
+        if a.data {
+            return ddl::statements::<Fail>(&doc, &a.dialect, &script, |q| Ok(writeln!(out, "{q};")?))
+                .map_err(|e| if e.0.is_empty() { e } else { at(&a.file, e) });
+        }
+        let (before, after) = (a.section != Some(Section::PostData), a.section != Some(Section::PreData));
+        for q in script.before.iter().filter(|_| before) {
+            writeln!(out, "{q};")?;
+        }
+        if before && after && !script.before.is_empty() && !script.after.is_empty() {
+            writeln!(out, "-- the data goes here")?;
+        }
+        for q in script.after.iter().filter(|_| after) {
+            writeln!(out, "{q};")?;
+        }
+        Ok(())
+    })?;
+    tell(&script.notes);
+    Ok(0)
+}
+
+fn make_dump(a: &Dump) -> Result<u8> {
+    let path = &a.output;
+    if path.exists() && !a.force {
+        return fail(format!("{} is there already; --force replaces it", path.display()));
+    }
+    // the address may have a password: messages have only its beginning
+    let kind = a.database.split(':').next().unwrap_or_default();
+    let source = dump::Source::new(connect::connect(&a.database, false).map_err(|e| Fail(format!("{kind}: {e}")))?);
+    let counts = dump::dump(&source, &a.table, a.schema.as_deref(), !a.no_data).and_then(|mut d| {
+        let lines: Vec<&str> = d.lines.iter().map(String::as_str).collect();
+        Ok(txtab::write_file(path, &mut d.tables, &lines)?)
+    });
+    let counts = counts.map_err(|e| Fail(format!("{kind}: {e}")))?;
+    say(&format!("{}: {} tables, {} records", path.display(), counts.len(), counts.iter().sum::<usize>()))?;
+    for (what, n) in source.left_out() {
+        eprintln!("not in the file: {what}{}", if n > 1 { format!(" ({n})") } else { String::new() });
+    }
+    let chosen = if a.no_sum { Vec::new() } else { algorithms(&a.algorithm) };
+    for old in Algorithm::ALL.into_iter().filter(|o| a.force && !chosen.contains(o)) {
+        let file = old.file_of(path);
+        if file.is_file() {
+            eprintln!("{} is about the file that was here before", file.display());
+        }
+    }
+    for algorithm in chosen {
+        let (file, _) = sums::write(path, &Doc::default(), algorithm).map_err(|e| at(path, e))?;
+        say(&file.display().to_string())?;
+    }
+    Ok(0)
+}
+
+fn make_restore(a: &Restore) -> Result<u8> {
+    let (doc, name) = (opened(&a.file)?, a.file.display());
+    let (found, problems) = sums::check(&a.file, &doc);
+    let mut wrong = problems.clone();
+    wrong.extend(doc.diagnostics.iter().filter(|d| d.fails_verify()).map(ToString::to_string));
+    for w in &wrong {
+        eprintln!("{name}: {w}");
+    }
+    if !wrong.is_empty() && !a.force {
+        return fail("nothing was done; --force restores it all the same");
+    }
+    for f in found.iter().filter(|_| problems.is_empty()) {
+        say(&format!("{f} matches"))?;
+    }
+    let kind = a.database.split(':').next().unwrap_or_default().to_lowercase();
+    let own = restore::own_sql(&doc, if kind == "postgresql" { "postgres" } else { &kind });
+    if !own.is_empty() && !a.run_sql {
+        eprintln!("{name} has SQL of its own. Read it, then allow it with --run-sql:");
+        for s in own {
+            eprintln!("  line {}: {}", s.line, restore::shown(s));
+        }
+        return Ok(1);
+    }
+    let made = connect::connect(&a.database, true).and_then(|mut db| restore::restore(&doc, &mut db)).map_err(|e| at(&a.file, e))?;
+    let records: usize = made.counts.iter().map(|c| c.1).sum();
+    let each: Vec<String> = made.counts.iter().map(|(n, c)| format!("{n} ({c})")).collect();
+    say(&format!("{} tables, {records} records: {}", made.counts.len(), each.join(", ")))?;
+    tell(&made.notes);
+    Ok(0)
+}
+
+fn describe(a: &Describe) -> Result<u8> {
+    let screen_only = a.output.as_deref() == Some(Path::new("-"));
+    let path = a.output.clone().unwrap_or_else(|| a.file.with_extension("txtab"));
+    let read = std::fs::read(&a.file).map_err(|e| at(&a.file, e))?;
+    if !screen_only {
+        if path.exists() && !a.force {
+            return fail(format!("{} is there already; --force replaces it", path.display()));
+        }
+        let directory = |p: &Path| std::path::absolute(p).ok().and_then(|p| p.parent().and_then(|d| d.canonicalize().ok()));
+        if directory(&path).is_none() || directory(&path) != directory(&a.file) {
+            return fail("the description has to be in the directory of the file it describes");
+        }
+    }
+    let text = txtab::describe(&read, &base(&a.file), a.encoding.as_deref(), a.delim.as_deref()).map_err(|e| at(&a.file, e))?;
+    if screen_only {
+        screen(|out| Ok(out.write_all(text.as_bytes())?))?;
+    } else {
+        std::fs::write(&path, text).map_err(|e| at(&path, e))?;
+        say(&path.display().to_string())?;
+    }
+    Ok(0)
+}
+
+fn sum(path: &Path, asked: &[Algorithm]) -> Result<u8> {
+    let doc = opened(path)?;
+    for algorithm in algorithms(asked) {
+        let (file, names) = sums::write(path, &doc, algorithm).map_err(|e| at(path, e))?;
+        say(&format!("{}: {}", file.display(), names.join(", ")))?;
+    }
+    Ok(0)
+}

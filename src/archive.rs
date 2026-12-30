@@ -81,7 +81,7 @@ impl Files for Archive {
 }
 
 /// Lines of the main file that belong in the ZIP comment.
-fn description(main: &str) -> Vec<&str> {
+pub(crate) fn description(main: &str) -> Vec<&str> {
     let mut lines = main.split('\n').map(|s| s.strip_suffix('\r').unwrap_or(s));
     let mut out: Vec<&str> = lines.next().into_iter().collect();
     let mut data = false;
@@ -117,7 +117,7 @@ fn level(s: &str) -> usize {
     }
 }
 
-fn text(main: &[u8]) -> Option<&str> {
+pub(crate) fn text(main: &[u8]) -> Option<&str> {
     std::str::from_utf8(main.strip_prefix(BOM).unwrap_or(main)).ok()
 }
 

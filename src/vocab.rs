@@ -56,6 +56,7 @@ pub(crate) struct Kind {
     pub max_chars: usize,
     pub excluded_chars: Vec<char>,
     pub unsafe_patterns: Vec<String>,
+    pub utf8_labels: Vec<String>,
 }
 
 #[derive(Deserialize)]

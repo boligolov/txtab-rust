@@ -1,11 +1,24 @@
-[package]
-name = "txtab"
+[workspace]
+members = ["cli"]
+
+[workspace.package]
 version = "1.0.0-dev"
 edition = "2024"
 rust-version = "1.89"
-description = "Text Tables (.txtab), CSV that describes itself: read, check, write, edit, and make SQL tables from it"
 license = "MIT"
 repository = "https://github.com/boligolov/txtab-rust"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[package]
+name = "txtab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Text Tables (.txtab), CSV that describes itself: read, check, write, edit, and make SQL tables from it"
+license.workspace = true
+repository.workspace = true
 keywords = ["csv", "txtab", "texttables", "metadata", "ddl"]
 categories = ["parser-implementations", "encoding", "database"]
 include = ["src/**", "README.md", "LICENSE"]
@@ -17,10 +30,11 @@ regex = "1.13.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
 sha2 = "0.11.3"
+unicode-normalization = "0.1.26"
 zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
-[lints.rust]
-unsafe_code = "forbid"
+[lints]
+workspace = true
 
 # regular expressions are slow without it
 [profile.dev.package."*"]

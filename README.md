@@ -2,7 +2,7 @@
 
 Rust library for **Text Tables** (`.txtab`), CSV that describes itself. It reads all of [Text Tables 1](https://github.com/boligolov/txtab) with its extensions, checks files, writes new ones, changes existing ones, and makes SQL tables from them. It has no database drivers and never runs SQL.
 
-The `txtab` command line will be here too. It is not written yet.
+The [`txtab` command line](cli/README.md) is here too. It has the drivers, and works on top of the library.
 
 ## Read and check
 

@@ -83,6 +83,26 @@ impl Doc {
         self.diagnostics.push(Diagnostic::new(code, line, detail));
     }
 
+    /// The files the document refers to, each once: data, column files, SQL scripts.
+    pub fn references(&self) -> Vec<String> {
+        let mut out = indexmap::IndexSet::new();
+        for t in &self.tables {
+            let Some(r) = &t.reference else { continue };
+            let path = crate::files::resolve(r);
+            if crate::archive::storage(&t.keys).columns {
+                let all = self.files.list(&path).into_iter().filter(|n| n.ends_with(".col"));
+                out.extend(all.map(|n| if path.is_empty() { n } else { format!("{path}/{n}") }));
+            } else {
+                out.insert(path);
+            }
+        }
+        out.extend(self.sql.iter().filter_map(|s| match &s.source {
+            SqlSource::Script(path) => Some(crate::files::resolve(path)),
+            SqlSource::Statement(_) => None,
+        }));
+        out.into_iter().collect()
+    }
+
     /// Reads a file the document refers to: a script of a `# sql-…` line. None when it cannot be read.
     pub fn open(&self, reference: &str) -> Option<Vec<u8>> {
         crate::files::open(&*self.files, reference)

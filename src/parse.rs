@@ -210,19 +210,33 @@ pub(crate) fn unsafe_path(path: &str) -> bool {
     false
 }
 
+/// Bytes of a file that were read in an encoding.
+pub(crate) struct Decoded {
+    /// None: the bytes are not valid in it, or there is a U+0000.
+    pub text: Option<String>,
+    /// A byte order mark said what the encoding is.
+    pub marked: bool,
+}
+
+/// Reads bytes in the encoding their byte order mark tells, else in that of a label; None when the label is not known.
+pub(crate) fn decode_as(raw: &[u8], label: &str) -> Option<Decoded> {
+    let marks = [(BOM, UTF_8), (&b"\xff\xfe"[..], UTF_16LE), (b"\xfe\xff", UTF_16BE)];
+    let mark = marks.iter().find_map(|(mark, e)| Some((raw.strip_prefix(*mark)?, *e)));
+    let marked = mark.is_some();
+    let (raw, encoding) = match mark {
+        Some(x) => x,
+        None => (raw, Encoding::for_label(label.as_bytes()).filter(|e| *e != REPLACEMENT)?),
+    };
+    let text = encoding.decode_without_bom_handling_and_without_replacement(raw).filter(|t| !t.contains('\0'));
+    Some(Decoded { text: text.map(Cow::into_owned), marked })
+}
+
 /// The text of a file of a table; None when its encoding is not known.
 pub(crate) fn decode(t: &Table, raw: &[u8]) -> Result<Option<String>> {
-    let marked = [(BOM, UTF_8), (&b"\xff\xfe"[..], UTF_16LE), (b"\xfe\xff", UTF_16BE)];
-    let (raw, encoding) = match marked.iter().find_map(|(mark, e)| Some((raw.strip_prefix(*mark)?, *e))) {
-        Some(x) => x,
-        None => match Encoding::for_label(t.keys.get("encoding").unwrap_or("utf-8").as_bytes()) {
-            Some(e) if e != REPLACEMENT => (raw, e),
-            _ => return Ok(None),
-        },
-    };
-    match encoding.decode_without_bom_handling_and_without_replacement(raw) {
-        Some(text) if !text.contains('\0') => Ok(Some(text.into_owned())),
-        _ => fail("encoding-invalid-bytes", t.line, t.reference.clone().unwrap_or_default()),
+    match decode_as(raw, t.keys.get("encoding").unwrap_or("utf-8")) {
+        None => Ok(None),
+        Some(Decoded { text: None, .. }) => fail("encoding-invalid-bytes", t.line, t.reference.clone().unwrap_or_default()),
+        Some(d) => Ok(d.text),
     }
 }
 

@@ -1,0 +1,28 @@
+[package]
+name = "txtab-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "txtab, the command line for Text Tables (.txtab): check, describe, dump a database into a file and restore it"
+
+[[bin]]
+name = "txtab"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+regex = "1"
+md-5 = "0.11.0"
+mysql = { version = "28.0.4", default-features = false, features = ["minimal-rust", "native-tls"] }
+native-tls = "0.2.18"
+postgres = "0.19.15"
+postgres-native-tls = "0.5.3"
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+sha1 = "0.11.0"
+sha2 = "0.11.3"
+txtab = { path = "..", version = "1.0.0-dev" }
+
+[lints]
+workspace = true

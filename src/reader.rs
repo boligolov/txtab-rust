@@ -4,9 +4,10 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::error::Diagnostic;
 use crate::files::{Directory, Files, NoFiles};
 use crate::model::Doc;
-use crate::parse::parse_core;
+use crate::parse::{BOM, parse_core};
 use crate::{archive, ext};
 
 /// The extensions of the specification.
@@ -22,6 +23,27 @@ pub fn load(path: impl AsRef<Path>) -> io::Result<Doc> {
 /// Reads the bytes of a `.txtab`. Files it refers to are not read: see [`Reader::files`].
 pub fn parse(data: &[u8]) -> Doc {
     Reader::new().parse(data)
+}
+
+/// The description of a `.txtab` or a `.txtab.zip` without the data, as it is written. The data is not checked, and of an
+/// archive with a comment only the comment is read. None: it is not a Text Tables file.
+pub fn peek(data: Vec<u8>) -> Result<Option<String>, Diagnostic> {
+    let is_ours = |d: &[u8]| d.strip_prefix(BOM).unwrap_or(d).starts_with(b"# texttables=");
+    let mut main = data;
+    if main.starts_with(b"PK") {
+        let (_, inner, comment) = archive::open(main)?;
+        if is_ours(&comment) {
+            return Ok(Some(String::from_utf8_lossy(&comment).into_owned()));
+        }
+        main = inner;
+    }
+    if !is_ours(&main) {
+        return Ok(None);
+    }
+    match archive::text(&main) {
+        Some(text) => Ok(Some(archive::description(text).into_iter().flat_map(|s| [s, "\n"]).collect())),
+        None => Err(Diagnostic::new("encoding-invalid-bytes", 0, "")),
+    }
 }
 
 /// A reader with other settings: which extensions it knows, and where the files are.
