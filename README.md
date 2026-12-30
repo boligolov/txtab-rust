@@ -62,16 +62,14 @@ let written = txtab::ddl::sql_for(&doc, "postgres-17", None)?;   // the SQL that
 
 Dialects: postgres, mysql, mariadb, mssql, oracle, clickhouse, duckdb, sqlite.
 
-## Build from source
+## Vocabularies
 
-The code is driven by the vocabularies of the specification: [core.json](https://texttables.dev/spec/core.json), [extensions.json](https://texttables.dev/spec/extensions.json) and [ddl.json](https://texttables.dev/spec/ddl.json). There is no copy of them in this repository. Download them after cloning, and again when the specification changes:
+The code is driven by the vocabularies of the specification: [core.json](https://texttables.dev/spec/core.json), [extensions.json](https://texttables.dev/spec/extensions.json) and [ddl.json](https://texttables.dev/spec/ddl.json). Copies of them are in `src/data`. To take new versions when the specification changes:
 
 ```sh
 scripts/fetch-spec.sh
 powershell -ExecutionPolicy Bypass -File scripts/fetch-spec.ps1   # Windows
 ```
-
-A published crate has them inside.
 
 ## Tests
 
