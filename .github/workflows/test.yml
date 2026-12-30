@@ -1,0 +1,54 @@
+name: test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+        working-directory: txtab-rust
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: txtab-rust
+      - uses: actions/checkout@v7
+        with:
+          repository: boligolov/txtab
+          path: texttables
+      - run: rustup update stable --no-self-update && rustup default stable && rustup component add rustfmt clippy
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            txtab-rust/target
+          key: ${{ runner.os }}-${{ hashFiles('txtab-rust/Cargo.lock') }}
+      - name: The vocabularies are those of the specification
+        run: for f in core extensions ddl; do diff src/data/$f.json ../texttables/spec/$f.json; done
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+
+  oldest-rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      # rust-version of Cargo.toml
+      - run: rustup toolchain install 1.89 --profile minimal
+      - run: cargo +1.89 check --locked --workspace
