@@ -156,3 +156,16 @@ fn write() {
         Ok(())
     });
 }
+
+/// The SQL of the file makes the table, but the data would have nowhere to go.
+#[test]
+fn data_of_a_table_without_a_name() {
+    let doc = txtab::parse(b"# texttables=1\n# table rows=1\n# sql-pre-data sqlite CREATE TABLE x (id int)\nid\n1\n");
+    let script = txtab::ddl::script(&doc, "sqlite").unwrap();
+    let mut done = Vec::new();
+    let result = txtab::ddl::statements::<txtab::ddl::DdlError>(&doc, "sqlite", &script, |q| {
+        done.push(q.to_owned());
+        Ok(())
+    });
+    assert!(result.is_err() && done.is_empty(), "{done:?}");
+}

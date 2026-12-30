@@ -273,6 +273,10 @@ pub fn statements<E: From<DdlError>>(
 ) -> std::result::Result<(), E> {
     let db = base_of(dialect);
     let Some(rules) = RULES.get(db) else { return Err(DdlError(format!("no rules for {dialect}")).into()) };
+    if let Some(t) = doc.tables.iter().find(|t| t.name.is_none()) {
+        // the SQL of the file makes it, but under which name
+        return Err(DdlError(format!("the data of table {} has nowhere to go: write # table name=…", t.position)).into());
+    }
     if matches!(db, "mysql" | "mariadb") {
         // moments are written in UTC without saying so; a 0 stays a 0 in a numbered column; 0000-00-00 comes back as it was
         each("set time_zone = '+00:00'")?;
