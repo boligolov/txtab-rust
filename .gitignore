@@ -1,1 +1,4 @@
 /target
+
+# vocabularies of the specification: scripts/fetch-spec downloads them
+/src/data/

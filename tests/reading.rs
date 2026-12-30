@@ -209,6 +209,6 @@ fn the_vocabularies_are_those_of_the_specification() {
     for name in ["core", "extensions", "ddl"] {
         let read = |p: std::path::PathBuf| serde_json::from_str::<Value>(&std::fs::read_to_string(p).unwrap()).unwrap();
         let own = read(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("src/data/{name}.json")));
-        assert!(own == read(common::spec().join(format!("spec/{name}.json"))), "copy spec/{name}.json to src/data");
+        assert!(own == read(common::spec().join(format!("spec/{name}.json"))), "src/data/{name}.json is not that of the specification: scripts/fetch-spec");
     }
 }
