@@ -143,7 +143,7 @@ fn table(doc: &Doc, t: &Table) -> Vec<String> {
     let described: HashSet<usize> = t.columns.iter().filter_map(|c| c.position).collect();
     for (p, h) in t.header_cells.iter().flatten().enumerate().filter(|(p, _)| !described.contains(p)) {
         let mut row = vec![String::new(); 6];
-        row[0] = code(h);
+        row[0] = if h.is_empty() { code(&format!("column {p}")) } else { code(h) };
         rows.push((p, row));
     }
     rows.sort_by_key(|r| r.0);
@@ -196,4 +196,14 @@ pub fn markdown(doc: &Doc, title: &str) -> String {
         out.extend(table(doc, t));
     }
     format!("{}\n", out.join("\n").trim_end_matches('\n'))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_column_without_a_header() {
+        let doc = crate::parse(b"# texttables=1\n# column name=a type=int\na;\n1;2\n");
+        let page = super::markdown(&doc, "t");
+        assert!(page.contains("| `a` | `int` |\n| `column 1` |  |\n"), "{page}");
+    }
 }
