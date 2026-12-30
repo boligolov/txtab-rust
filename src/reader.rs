@@ -1,0 +1,104 @@
+//! A file with all its extensions.
+
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+
+use crate::files::{Directory, Files, NoFiles};
+use crate::model::Doc;
+use crate::parse::parse_core;
+use crate::{archive, ext};
+
+/// The extensions of the specification.
+pub const EXTENSIONS: [&str; 6] = ["constraints", "formats", "analytics", "sizes", "links", "archive"];
+
+/// Reads a `.txtab` or a `.txtab.zip` from a disk, with the files it refers to.
+///
+/// The error is that of the disk. What is wrong with the file itself is in [`Doc::diagnostics`].
+pub fn load(path: impl AsRef<Path>) -> io::Result<Doc> {
+    Reader::new().load(path)
+}
+
+/// Reads the bytes of a `.txtab`. Files it refers to are not read: see [`Reader::files`].
+pub fn parse(data: &[u8]) -> Doc {
+    Reader::new().parse(data)
+}
+
+/// A reader with other settings: which extensions it knows, and where the files are.
+#[derive(Clone)]
+pub struct Reader {
+    extensions: Vec<&'static str>,
+    files: Arc<dyn Files>,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Reader {
+    pub fn new() -> Self {
+        Self { extensions: EXTENSIONS.to_vec(), files: Arc::new(NoFiles) }
+    }
+
+    /// Only these extensions; keys and lines of the others are reported as unknown. Names that are not in
+    /// [`EXTENSIONS`] are left out.
+    pub fn extensions(mut self, names: &[&str]) -> Self {
+        self.extensions = EXTENSIONS.into_iter().filter(|x| names.contains(x)).collect();
+        self
+    }
+
+    /// Where the files are that a document refers to: a [`Directory`], or your own.
+    pub fn files(mut self, files: impl Files + 'static) -> Self {
+        self.files = Arc::new(files);
+        self
+    }
+
+    pub(crate) fn shared_files(mut self, files: Arc<dyn Files>) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// Never fails: see [`Doc::recognized`], [`Doc::error`] and [`Doc::diagnostics`].
+    pub fn parse(&self, data: &[u8]) -> Doc {
+        let mut doc = parse_core(data, Arc::clone(&self.files), &self.extensions);
+        if !doc.ok() {
+            return doc;
+        }
+        if self.extensions.contains(&"archive") {
+            let wrong: Vec<_> = doc.tables.iter().map(|t| (archive::storage(&t.keys).wrong, t.line, t.label())).collect();
+            for (n, line, label) in wrong {
+                for _ in 0..n {
+                    doc.report("storage-invalid", line, label.clone());
+                }
+            }
+        }
+        ext::apply(&mut doc, &self.extensions);
+        doc
+    }
+
+    /// Reads the bytes of a `.txtab.zip`. The files are those in the archive.
+    pub fn parse_archive(&self, data: Vec<u8>) -> Doc {
+        let (files, main, comment) = match archive::open(data) {
+            Ok(x) => x,
+            Err(e) => return Doc { diagnostics: vec![e.clone()], error: Some(e), ..Doc::default() },
+        };
+        let mut doc = self.clone().files(files).parse(&main);
+        if doc.ok() && comment.starts_with(b"# texttables=") && !archive::comment_fits(&comment, &main) {
+            doc.report("archive-comment-mismatch", 0, "");
+        }
+        doc
+    }
+
+    /// Reads a file from a disk; the files it refers to are next to it.
+    pub fn load(&self, path: impl AsRef<Path>) -> io::Result<Doc> {
+        let path = path.as_ref();
+        let data = std::fs::read(path)?;
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) {
+            return Ok(self.parse_archive(data));
+        }
+        let directory = path.parent().unwrap_or(Path::new("")).to_owned();
+        Ok(self.clone().files(Directory(directory)).parse(&data))
+    }
+}

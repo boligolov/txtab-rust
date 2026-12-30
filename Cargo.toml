@@ -1,0 +1,27 @@
+[package]
+name = "txtab"
+version = "1.0.0-dev"
+edition = "2024"
+rust-version = "1.89"
+description = "Text Tables (.txtab), CSV that describes itself: read, check, write, edit, and make SQL tables from it"
+license = "MIT"
+repository = "https://github.com/boligolov/txtab-rust"
+keywords = ["csv", "txtab", "texttables", "metadata", "ddl"]
+categories = ["parser-implementations", "encoding", "database"]
+include = ["src/**", "README.md", "LICENSE"]
+
+[dependencies]
+encoding_rs = "0.8.44"
+indexmap = { version = "2.15.0", features = ["serde"] }
+regex = "1.13.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["preserve_order", "raw_value"] }
+sha2 = "0.11.3"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+# regular expressions are slow without it
+[profile.dev.package."*"]
+opt-level = 2

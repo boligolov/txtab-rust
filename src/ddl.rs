@@ -1,0 +1,809 @@
+//! A description → `CREATE TABLE` for a database, by the rules of the specification: data/ddl.json.
+//!
+//! ```
+//! let doc = txtab::parse(b"# texttables=1\n# table name=t primary-key=id\n# column name=id type=long\n# column name=x type=string(9)\n");
+//! let s = txtab::ddl::script(&doc, "postgres")?;
+//! assert_eq!(s.before, ["create table \"t\" (\n  \"id\" bigint not null,\n  \"x\" varchar(9),\n  primary key (\"id\")\n)"]);
+//! # Ok::<(), txtab::ddl::DdlError>(())
+//! ```
+//!
+//! This only writes SQL. It never runs any. Nothing is dropped silently: what a database cannot do is in [`Script::notes`].
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::LazyLock;
+
+use indexmap::IndexMap;
+use regex::{Captures, Regex};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+use crate::attrs::Attrs;
+use crate::model::{Doc, Sql, SqlSource, Table};
+use crate::parse::{BOM, unescape};
+use crate::types::{Type, base64, date_of, elements, seconds};
+use crate::vocab::regex;
+
+type Map<T> = IndexMap<String, T>;
+
+#[derive(Deserialize)]
+struct File {
+    dialects: Map<Rules>,
+}
+
+#[derive(Deserialize)]
+struct Rules {
+    name: String,
+    quote: (String, String),
+    name_max: Option<NameMax>,
+    #[serde(default)]
+    not_in_names: String,
+    types: Map<TypeRules>,
+    literals: Literals,
+    default_by: Map<String>,
+    default_in_parentheses: Option<String>,
+    identity: Identity,
+    comments: Comments,
+    #[serde(default)]
+    after_table: String,
+    not_null: Option<NotNull>,
+    keys: Keys,
+    #[serde(default)]
+    warnings: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct NameMax {
+    length: usize,
+    #[serde(rename = "in")]
+    unit: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TypeRules {
+    Sql(String),
+    Many(Vec<TypeRule>),
+    One(TypeRule),
+}
+
+#[derive(Deserialize)]
+struct TypeRule {
+    sql: String,
+    #[serde(default)]
+    with: Vec<String>,
+    #[serde(default)]
+    max: Map<u64>,
+    #[serde(default)]
+    key: bool,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Literals {
+    boolean: (String, String),
+    string: String,
+    #[serde(default)]
+    backslash_doubled: bool,
+    special_numbers: Option<String>,
+    date: String,
+    datetime: String,
+    separator: String,
+    datetimetz: String,
+    offset: String,
+    binary: String,
+    array: String,
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+#[derive(Default)]
+struct Identity {
+    column: Option<String>,
+    only_primary_key: bool,
+    types: Map<String>,
+    before: Vec<String>,
+    after_data: Vec<String>,
+    key: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Comments {
+    in_table: Option<String>,
+    in_column: Option<String>,
+    table: Option<String>,
+    column: Option<String>,
+    note: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct NotNull {
+    nullable: String,
+    except: String,
+}
+
+#[derive(Deserialize)]
+struct Keys {
+    primary_key: String,
+    unique: String,
+    foreign_key: String,
+    index: String,
+    check: String,
+    on_delete: Vec<String>,
+    #[serde(default)]
+    on_delete_not_on: Vec<String>,
+    #[serde(default)]
+    one_cascade_path: bool,
+    #[serde(default)]
+    check_named: bool,
+    #[serde(default)]
+    foreign_key_named: bool,
+    #[serde(default)]
+    one_index_per_columns: bool,
+    not_in_keys: Option<String>,
+    max_bytes: Option<MaxBytes>,
+}
+
+#[derive(Deserialize)]
+struct MaxBytes {
+    total: u64,
+    character: u64,
+}
+
+static RULES: LazyLock<Map<Rules>> = LazyLock::new(|| {
+    let f: File = serde_json::from_str(include_str!("data/ddl.json")).expect("ddl.json");
+    f.dialects
+});
+
+/// The databases there are rules for.
+pub fn dialects() -> impl Iterator<Item = &'static str> {
+    RULES.keys().map(String::as_str)
+}
+
+/// What is reported for every script of a dialect.
+pub fn warnings(dialect: &str) -> &'static [String] {
+    RULES.get(base_of(dialect)).map_or(&[], |r| &r.warnings)
+}
+
+fn base_of(dialect: &str) -> &str {
+    dialect.split('-').next().unwrap_or_default()
+}
+
+/// The tables cannot be made in this database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DdlError(String);
+
+impl fmt::Display for DdlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for DdlError {}
+
+type Result<T> = std::result::Result<T, DdlError>;
+
+fn refuse<T>(why: impl Into<String>) -> Result<T> {
+    Err(DdlError(why.into()))
+}
+
+/// Everything that makes the tables of a file in a database.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Script {
+    /// Statements before the data: what the file has for it, then the tables.
+    pub before: Vec<String>,
+    /// After the data: counters, comments, indexes, foreign keys, and what the file has for it.
+    pub after: Vec<String>,
+    /// What the database cannot do, and what was assumed.
+    pub notes: Vec<String>,
+    /// The tables in the order to fill them.
+    pub order: Vec<String>,
+}
+
+/// A column with what a database has to know.
+#[derive(Clone)]
+struct Col {
+    name: String,
+    position: usize,
+    typ: Type,
+    attrs: Attrs,
+    default: Option<String>,
+    choices: Vec<String>,
+    required: bool,
+    unsigned: bool,
+    identity: bool,
+    /// Dialect → type.
+    sql_types: HashMap<String, String>,
+    /// The number of the next record, when the records are known.
+    start: Option<i128>,
+}
+
+#[derive(Clone)]
+struct Tab {
+    name: String,
+    schema: Option<String>,
+    description: Option<String>,
+    primary_key: Vec<String>,
+    columns: Vec<Col>,
+    unique: Vec<Vec<String>>,
+    index: Vec<Vec<String>>,
+    foreign_keys: Vec<Fk>,
+    notes: Vec<String>,
+}
+
+#[derive(Clone)]
+struct Fk {
+    columns: Vec<String>,
+    table: String,
+    target: Vec<String>,
+    /// Empty when there is none.
+    on_delete: String,
+}
+
+/// Fills in `{name}` places.
+fn fill(template: &str, values: &[(&str, &str)]) -> String {
+    static PLACE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{([a-z_]+)\}").expect("a regular expression"));
+    let value = |m: &Captures| values.iter().find(|(k, _)| *k == &m[1]).map_or_else(|| m[0].to_owned(), |(_, v)| (*v).to_owned());
+    PLACE.replace_all(template, value).into_owned()
+}
+
+fn matches_whole(pattern: Option<&String>, s: &str) -> bool {
+    pattern.is_some_and(|p| regex(p).is_match(s))
+}
+
+impl Rules {
+    fn sql_type(&self, c: &Col, db: &str, key: bool, notes: &mut Vec<String>) -> Result<String> {
+        if let Some(own) = c.sql_types.get(db).filter(|t| !t.is_empty()) {
+            return Ok(own.clone());
+        }
+        let mut note = |n: &str| notes.push(format!("{}: {n}", c.name));
+        if c.typ.array {
+            return match self.types.get("array") {
+                Some(TypeRules::Sql(sql)) => Ok(sql.replace("{type}", &self.sql_type(&Col { typ: c.typ.element(), ..c.clone() }, db, false, notes)?)),
+                Some(TypeRules::One(r)) => {
+                    note(r.note.as_deref().unwrap_or_default());
+                    Ok(r.sql.clone())
+                }
+                _ => refuse(format!("{}: no arrays in {db}", c.name)),
+            };
+        }
+        let name = format!("{}{}", c.typ.name(), if c.unsigned && c.typ.is_integer() { " unsigned" } else { "" });
+        let rules = match self.types.get(&name) {
+            Some(TypeRules::Sql(sql)) => return Ok(sql.clone()),
+            Some(TypeRules::Many(all)) => &all[..],
+            Some(TypeRules::One(r)) => std::slice::from_ref(r),
+            None => &[],
+        };
+        let size = |k: &str| c.typ.param(k);
+        for r in rules {
+            let fits = r.with.iter().all(|k| size(k).is_some()) && r.max.iter().all(|(k, top)| size(k).is_none_or(|n| n <= *top));
+            if !fits || r.key && !key {
+                continue;
+            }
+            if let Some(n) = &r.note {
+                note(n);
+            }
+            let sizes: Vec<(&str, String)> = ["length", "precision", "scale", "fraction"].into_iter().filter_map(|k| Some((k, size(k)?.to_string()))).collect();
+            return Ok(fill(&r.sql, &sizes.iter().map(|(k, v)| (*k, v.as_str())).collect::<Vec<_>>()));
+        }
+        refuse(format!("{}: no type for {} in {db}", c.name, c.typ))
+    }
+
+    fn quote(&self, n: &str) -> Result<String> {
+        if let Some(max) = &self.name_max
+            && (if max.unit == "bytes" { n.len() } else { n.chars().count() }) > max.length
+        {
+            return refuse(format!("{}: the name is too long: {n}", self.name));
+        }
+        if n.contains(|c| self.not_in_names.contains(c)) {
+            return refuse(format!("{}: a name cannot have {}: {n}", self.name, self.not_in_names));
+        }
+        let (a, b) = &self.quote;
+        Ok(format!("{a}{}{b}", n.replace(b, &b.repeat(2))))
+    }
+
+    fn quote_all(&self, names: &[String]) -> Result<String> {
+        Ok(names.iter().map(|n| self.quote(n)).collect::<Result<Vec<_>>>()?.join(", "))
+    }
+
+    fn text(&self, s: &str) -> String {
+        let s = if self.literals.backslash_doubled { s.replace('\\', "\\\\") } else { s.to_owned() };
+        self.literals.string.replace("{}", &s.replace('\'', "''"))
+    }
+
+    /// A value that is not null as a literal.
+    fn value(&self, v: &str, c: &Col, typ: Type, db: &str) -> Result<String> {
+        let lit = &self.literals;
+        let wrong = || DdlError(format!("{}: {v:?} is not a {typ}", c.name));
+        if typ.array {
+            if lit.array == "json" {
+                return Ok(self.text(v));
+            }
+            let one = typ.element();
+            let elements = elements(v).ok_or_else(wrong)?;
+            let elements = elements.into_iter().map(|x| match x {
+                "null" => Ok(None),
+                x if typ.name() != "json" && x.starts_with('"') => serde_json::from_str::<String>(x).map(Some).map_err(|_| wrong()),
+                x => Ok(Some(x.to_owned())),
+            });
+            let elements = elements.collect::<Result<Vec<Option<String>>>>()?;
+            if lit.array == "{}" {
+                let one = |x: Option<String>| match x {
+                    None => Ok("NULL".to_owned()),
+                    Some(x) => {
+                        let x = if typ.name() == "binary" { format!("\\x{}", hex(&base64(&x).ok_or_else(wrong)?)) } else { x };
+                        Ok(format!("\"{}\"", x.replace('\\', "\\\\").replace('"', "\\\"")))
+                    }
+                };
+                return Ok(self.text(&format!("{{{}}}", elements.into_iter().map(one).collect::<Result<Vec<_>>>()?.join(","))));
+            }
+            let all = elements.into_iter().map(|x| x.map_or_else(|| Ok("NULL".to_owned()), |x| self.value(&x, c, one, db)));
+            return Ok(format!("[{}]", all.collect::<Result<Vec<_>>>()?.join(",")));
+        }
+        Ok(match typ.name() {
+            "float" | "double" if matches!(v.trim_start_matches('-'), "NaN" | "Infinity") => match &lit.special_numbers {
+                Some(s) => s.replace("{}", v),
+                None => return refuse(format!("{} has no {v}", self.name)),
+            },
+            "float" | "double" if db == "oracle" => format!("to_binary_double('{v}')"),
+            _ if typ.is_number() => v.to_owned(),
+            "boolean" if typ.is_true(&c.attrs, v) => lit.boolean.0.clone(),
+            "boolean" => lit.boolean.1.clone(),
+            "date" => lit.date.replace("{}", v),
+            "datetime" => lit.datetime.replace("{}", &v.replace('T', &lit.separator)),
+            "datetimetz" => {
+                let (n, fraction) = seconds(v).ok_or_else(wrong)?;
+                let ((y, m, d), s) = (date_of(n.div_euclid(86_400)), n.rem_euclid(86_400));
+                let fraction = if fraction.is_empty() { String::new() } else { format!(".{fraction}") };
+                let offset = match lit.offset.as_str() {
+                    "utc, left out" => "",
+                    "+00:00" => "+00:00",
+                    _ => " +00:00",
+                };
+                let v = format!("{y:04}-{m:02}-{d:02}{}{:02}:{:02}:{:02}{fraction}{offset}", lit.separator, s / 3600, s / 60 % 60, s % 60);
+                lit.datetimetz.replace("{}", &v)
+            }
+            "binary" => lit.binary.replace("{}", &hex(&base64(v).ok_or_else(wrong)?)),
+            _ => self.text(v),
+        })
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A generated name that fits every database.
+fn short(name: String) -> String {
+    if name.len() <= 60 {
+        return name;
+    }
+    let start: String = name.chars().take(40).collect();
+    format!("{start}_{}", hex(&Sha256::digest(name.as_bytes())[..4]))
+}
+
+fn push_new<T: PartialEq>(all: &mut Vec<T>, x: T) {
+    if !all.contains(&x) {
+        all.push(x);
+    }
+}
+
+/// Tables in the order to create them, with the foreign keys the database can have. `own`: tables made by other SQL.
+fn ordered(all: Vec<Tab>, rules: &Rules, own: &HashSet<String>) -> Vec<Tab> {
+    let k = &rules.keys;
+    if k.foreign_key == "none" {
+        return all;
+    }
+    let mut keys: HashMap<String, Vec<Vec<String>>> = HashMap::new();
+    for t in &all {
+        let full = |u: &[String]| u.iter().all(|n| t.primary_key.contains(n) || t.columns.iter().any(|c| c.required && c.name == *n));
+        let unique = t.unique.iter().filter(|u| k.unique != "index where not null" || full(u));
+        keys.insert(t.name.clone(), std::iter::once(&t.primary_key).chain(unique).cloned().collect());
+    }
+    let target_first = k.foreign_key == "in_table, target first";
+    let mut reach: IndexMap<String, HashSet<String>> = all.iter().map(|t| (t.name.clone(), HashSet::from([t.name.clone()]))).collect();
+    let (mut done, mut todo) = (Vec::new(), all);
+    while !todo.is_empty() {
+        let left: HashSet<String> = todo.iter().map(|t| t.name.clone()).collect();
+        let waits = |t: &Tab| t.foreign_keys.iter().any(|f| f.table != t.name && left.contains(&f.table));
+        let next = if target_first { todo.iter().position(|t| !waits(t)).unwrap_or(0) } else { 0 };
+        let mut t = todo.remove(next);
+        for mut f in std::mem::take(&mut t.foreign_keys) {
+            if let Some(keys) = keys.get(&f.table).filter(|_| !own.contains(&f.table)) {
+                let sorted = |k: &[String]| {
+                    let mut k = k.to_vec();
+                    k.sort();
+                    k
+                };
+                let Some(key) = keys.iter().find(|k| sorted(k) == sorted(&f.target)) else {
+                    t.notes.push(format!("the foreign key to {} is left out: its target is no key", f.table));
+                    continue;
+                };
+                // the last one, when a column is there twice
+                let pair = |n: &String| f.target.iter().rposition(|x| x == n).map(|i| f.columns[i].clone()).unwrap_or_default();
+                f.columns = key.iter().map(pair).collect();
+                f.target.clone_from(key);
+            }
+            if target_first && f.table != t.name && left.contains(&f.table) {
+                t.notes.push(format!("the foreign key to {} is left out: it closes a circle", f.table));
+                continue;
+            }
+            let known = |act: &str| k.on_delete.iter().any(|x| *x == act.replace(' ', "-"));
+            let act = f.on_delete.replace(' ', "-");
+            let cols: Vec<&Col> = t.columns.iter().filter(|c| f.columns.contains(&c.name)).collect();
+            let mut needed = cols.iter().filter(|c| c.required || t.primary_key.contains(&c.name));
+            let refused = k.on_delete_not_on.iter().any(|x| match x.as_str() {
+                "identity" => cols.iter().any(|c| c.identity),
+                "set-null: required" => act == "set-null" && needed.clone().next().is_some(),
+                _ => act == "set-default" && needed.any(|c| c.default.is_none() && !c.attrs.has("default-by")),
+            });
+            if known(&act) && refused {
+                t.notes.push(format!("no on delete {} from {}: the database does not allow it for these columns", f.on_delete, f.table));
+                f.on_delete.clear();
+            }
+            if k.one_cascade_path && known(&f.on_delete) {
+                let below = reach.get(&t.name).cloned().unwrap_or_default();
+                let above = |to: &HashSet<String>| to.contains(&f.table);
+                if reach.values().any(|to| above(to) && !to.is_disjoint(&below)) {
+                    t.notes.push(format!("no on delete {} from {}: the database allows one path", f.on_delete, f.table));
+                    f.on_delete.clear();
+                } else {
+                    for to in reach.values_mut().filter(|to| to.contains(&f.table)) {
+                        to.extend(below.iter().cloned());
+                    }
+                }
+            }
+            t.foreign_keys.push(f);
+        }
+        done.push(t);
+    }
+    done
+}
+
+#[derive(Default)]
+struct Created {
+    before: Vec<String>,
+    after: Vec<String>,
+    foreign_keys: Vec<String>,
+    notes: Vec<String>,
+}
+
+fn create(t: &Tab, db: &str, rules: &Rules) -> Result<Created> {
+    static LENGTH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\A(varchar|varbinary|char|binary)\((\d+)\)").expect("a regular expression"));
+    static FRACTION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\((\d)\)").expect("a regular expression"));
+    let (k, comments) = (&rules.keys, &rules.comments);
+    let mut out = Created { notes: t.notes.clone(), ..Created::default() };
+    let (table, table_text) = (rules.quote(&t.name)?, rules.text(&t.name));
+    if let Some(s) = &t.schema {
+        out.notes.push(format!("schema {s} is not used: the table goes where the connection points"));
+    }
+    let sets = t.unique.iter().chain(&t.index).chain(t.foreign_keys.iter().map(|f| &f.columns));
+    let keyed: HashSet<&String> = t.primary_key.iter().chain(sets.flatten()).collect();
+    let is_key = |c: &Col| keyed.contains(&c.name) || !c.choices.is_empty();
+    let sql: HashMap<&str, String> =
+        t.columns.iter().map(|c| Ok((c.name.as_str(), rules.sql_type(c, db, is_key(c), &mut Vec::new())?))).collect::<Result<_>>()?;
+    let notes = &mut out.notes;
+    let mut fits = |names: &[String]| {
+        let types = || names.iter().filter_map(|n| sql.get(n.as_str()));
+        if types().any(|s| matches_whole(k.not_in_keys.as_ref(), s)) {
+            notes.push(format!("a key on {} is left out: its type cannot be in a key", names.join(",")));
+            return false;
+        }
+        if let Some(max) = &k.max_bytes {
+            let size = |s: &String| {
+                LENGTH.captures(s).map_or(8, |m| m[2].parse::<u64>().unwrap_or(u64::MAX).saturating_mul(if m[1].ends_with("char") { max.character } else { 1 }))
+            };
+            if types().map(size).fold(0, u64::saturating_add) > max.total {
+                notes.push(format!("a key on {} is left out: it is longer than {} bytes", names.join(","), max.total));
+                return false;
+            }
+        }
+        true
+    };
+    let pk: &[String] = if t.primary_key.is_empty() || fits(&t.primary_key) { &t.primary_key } else { &[] };
+    let (mut unique, mut index): (Vec<&Vec<String>>, Vec<&Vec<String>>) = (Vec::new(), Vec::new());
+    for u in t.unique.iter().filter(|u| fits(u)).filter(|u| u[..] != *pk) {
+        push_new(&mut unique, u);
+    }
+    for x in t.index.iter().filter(|x| fits(x)) {
+        if !k.one_index_per_columns {
+            index.push(x);
+        } else if x[..] != *pk && !unique.contains(&x) {
+            push_new(&mut index, x);
+        }
+    }
+    let foreign_keys: Vec<&Fk> = t.foreign_keys.iter().filter(|f| fits(&f.columns)).collect();
+
+    let (mut lines, mut extra) = (Vec::new(), Vec::new());
+    let mut pk_done = false;
+    for c in &t.columns {
+        let (n, name) = (&c.name, rules.quote(&c.name)?);
+        let mut ty = rules.sql_type(c, db, is_key(c), &mut out.notes)?;
+        if c.identity {
+            ty = rules.identity.types.get(&ty).cloned().unwrap_or(ty);
+        }
+        let needed = c.required || t.primary_key.contains(n);
+        let plain = ty.clone();
+        if let Some(x) = rules.not_null.as_ref().filter(|x| !needed && !ty.starts_with(&x.except)) {
+            ty = x.nullable.replace("{type}", &ty);
+        }
+        let name_text = rules.text(n);
+        let filled = [("table", table.as_str()), ("name", &name), ("type", &plain), ("table_text", &table_text), ("name_text", &name_text)];
+        let mut line = format!("{name} {ty}");
+        if c.identity {
+            let i = &rules.identity;
+            match i.column.as_ref().filter(|_| !i.only_primary_key || *pk == [n.clone()]) {
+                None => out.notes.push(format!("{n}: {}", i.note.as_deref().unwrap_or("no numbering of new records outside the primary key"))),
+                Some(column) => {
+                    let sequence = rules.quote(&short(format!("seq_{}_{n}", t.name)))?;
+                    let sequence_text = rules.text(&sequence);
+                    let filled = [&filled[..], &[("sequence", &sequence), ("sequence_text", &sequence_text)]].concat();
+                    for x in &i.before {
+                        let start = c.start.filter(|_| x.starts_with("create sequence")).map_or(String::new(), |n| format!(" start with {n}"));
+                        out.before.push(fill(x, &filled) + &start);
+                    }
+                    line = fill(column, &filled);
+                    pk_done |= i.only_primary_key;
+                    out.after.extend(i.after_data.iter().filter(|x| !x.contains("identity_insert")).map(|x| fill(x, &filled)));
+                    let leads = |key: &[String]| key.first() == Some(n);
+                    if let Some(key) = i.key.as_ref().filter(|_| !leads(pk) && !unique.iter().any(|u| leads(u))) {
+                        extra.push(fill(key, &filled));
+                    }
+                    if let Some(note) = i.note.as_ref().filter(|_| c.start.is_none()) {
+                        out.notes.push(format!("{n}: {note}"));
+                    }
+                }
+            }
+        }
+        if let Some(by) = c.attrs.get("default-by") {
+            match rules.default_by.get(by) {
+                None => out.notes.push(format!("{n}: no default for {by}")),
+                Some(x) => {
+                    let fraction = FRACTION.captures(&ty).map_or("0".to_owned(), |m| m[1].to_owned());
+                    line += &format!(" default {}", x.replace("{fraction}", &fraction));
+                }
+            }
+        } else if let Some(v) = &c.default {
+            let x = rules.value(v, c, c.typ, db)?;
+            let wrapped = rules.default_in_parentheses.as_ref().is_some_and(|p| Regex::new(&format!(r"\A(?:{p})")).is_ok_and(|r| r.is_match(&ty)));
+            line += &if wrapped { format!(" default ({x})") } else { format!(" default {x}") };
+        }
+        if needed && rules.not_null.is_none() && !(pk_done && *pk == [n.clone()]) {
+            line += " not null";
+        }
+        if !c.choices.is_empty() && !c.sql_types.contains_key(db) && !c.typ.array {
+            let one = |v: &String| if c.typ.is_integer() { rules.value(v, c, c.typ, db) } else { Ok(rules.text(v)) };
+            let check = format!("{name} in ({})", c.choices.iter().map(one).collect::<Result<Vec<_>>>()?.join(", "));
+            let own = || rules.quote(&short(format!("ck_{}_{n}", t.name)));
+            if k.check != "in_table" {
+                out.after.push(format!("alter table {table} add constraint {} check {check}", own()?));
+            } else if k.check_named {
+                line += &format!(" constraint {} check ({check})", own()?);
+            } else {
+                line += &format!(" check ({check})");
+            }
+        }
+        if let Some(d) = c.attrs.get("description").filter(|d| !d.is_empty()) {
+            let text = rules.text(d);
+            let filled = [&filled[..], &[("text", &text)]].concat();
+            if let Some(x) = &comments.in_column {
+                line += &fill(x, &filled);
+            } else if let Some(x) = &comments.column {
+                out.after.push(fill(x, &filled));
+            } else {
+                out.notes.extend(comments.note.clone());
+            }
+        }
+        lines.push(line);
+    }
+    lines.append(&mut extra);
+    if !pk.is_empty() && k.primary_key == "none" {
+        out.notes.push("the primary key is not checked".to_owned());
+    } else if !pk.is_empty() && !pk_done {
+        lines.push(format!("primary key ({})", rules.quote_all(pk)?));
+    }
+    for (i, u) in unique.into_iter().enumerate() {
+        let full = u.iter().all(|n| pk.contains(n) || t.columns.iter().any(|c| c.required && c.name == *n));
+        let names = rules.quote_all(u)?;
+        if k.unique == "none" {
+            out.notes.push("no unique keys".to_owned());
+        } else if k.unique == "ok" || full {
+            lines.push(format!("unique ({names})"));
+        } else {
+            // nulls would count as equal
+            let some = u.iter().map(|n| Ok(format!("{} is not null", rules.quote(n)?))).collect::<Result<Vec<_>>>()?.join(" and ");
+            out.after.push(format!("create unique index {} on {table} ({names}) where {some}", rules.quote(&short(format!("uq_{}_{i}", t.name)))?));
+        }
+    }
+    for (i, x) in index.into_iter().enumerate() {
+        if k.index == "none" {
+            out.notes.push("no indexes".to_owned());
+        } else {
+            out.after.push(format!("create index {} on {table} ({})", rules.quote(&short(format!("ix_{}_{i}", t.name)))?, rules.quote_all(x)?));
+        }
+    }
+    for (i, f) in foreign_keys.into_iter().enumerate() {
+        if k.foreign_key == "none" {
+            out.notes.push("no foreign keys".to_owned());
+            continue;
+        }
+        let mut q = format!("foreign key ({}) references {} ({})", rules.quote_all(&f.columns)?, rules.quote(&f.table)?, rules.quote_all(&f.target)?);
+        if !f.on_delete.is_empty() && f.on_delete != "no action" {
+            if k.on_delete.contains(&f.on_delete.replace(' ', "-")) {
+                q += &format!(" on delete {}", f.on_delete);
+            } else {
+                out.notes.push(format!("no on delete {}", f.on_delete));
+            }
+        }
+        if k.foreign_key.starts_with("in_table") {
+            lines.push(q);
+        } else if k.foreign_key_named {
+            out.foreign_keys.push(format!("alter table {table} add constraint {} {q}", rules.quote(&short(format!("fk_{}_{i}", t.name)))?));
+        } else {
+            out.foreign_keys.push(format!("alter table {table} add {q}"));
+        }
+    }
+    let key = if pk.is_empty() { "tuple()".to_owned() } else { format!("({})", rules.quote_all(pk)?) };
+    let mut end = rules.after_table.replace("{key}", &key);
+    if let Some(d) = t.description.as_deref().filter(|d| !d.is_empty()) {
+        let text = rules.text(d);
+        let filled = [("table", table.as_str()), ("table_text", &table_text), ("text", &text)];
+        if let Some(x) = &comments.in_table {
+            end += &fill(x, &filled);
+        } else if let Some(x) = &comments.table {
+            out.after.push(fill(x, &filled));
+        } else {
+            out.notes.extend(comments.note.clone());
+        }
+    }
+    out.before.push(format!("create table {table} (\n  {}\n){end}", lines.join(",\n  ")));
+    out.notes.sort();
+    out.notes.dedup();
+    Ok(out)
+}
+
+/// A table of a file, its columns in the order of the data.
+fn table(t: &Table, name: &str) -> Tab {
+    let string = Type::parse("string").expect("a type");
+    let (mut columns, mut notes) = (Vec::new(), Vec::new());
+    for c in &t.columns {
+        let a = &c.attrs;
+        let name = c.name().map_or_else(|| format!("column_{}", a.get("index").unwrap_or_default()), str::to_owned);
+        let typ = c.typ().unwrap_or_else(|| {
+            notes.push(format!("{name}: no type: taken for a text"));
+            string
+        });
+        let last = t.records.iter().filter_map(|r| r[c.position?].as_deref()?.parse::<i128>().ok()).max();
+        columns.push(Col {
+            position: c.position.or(c.index).unwrap_or(usize::MAX),
+            typ,
+            default: a.get("default").map(|d| if a.get("escape") == Some("backslash") { unescape(d) } else { d.to_owned() }),
+            choices: a.get("enum").map(|e| e.split('|').map(str::to_owned).collect()).unwrap_or_default(),
+            required: a.flag("required"),
+            unsigned: a.flag("unsigned"),
+            identity: a.flag("identity"),
+            sql_types: a.all("sql-type").iter().filter_map(|x| x.split_once(' ')).map(|(d, t)| (base_of(d).to_owned(), t.trim().to_owned())).collect(),
+            start: t.read.then(|| last.unwrap_or(0).max(0) + 1),
+            attrs: a.clone(),
+            name,
+        });
+    }
+    for p in (0..t.width.unwrap_or(0)).filter(|p| t.column_at(*p).is_none()) {
+        let cell = t.header_cells.as_ref().map(|h| h[p].clone()).filter(|h| !h.is_empty());
+        let name = cell.unwrap_or_else(|| format!("column_{p}"));
+        notes.push(format!("{name}: not described: taken for a text"));
+        columns.push(Col {
+            name,
+            position: p,
+            typ: string,
+            attrs: Attrs::new(),
+            default: None,
+            choices: Vec::new(),
+            required: false,
+            unsigned: false,
+            identity: false,
+            sql_types: HashMap::new(),
+            start: None,
+        });
+    }
+    columns.sort_by_key(|c| c.position);
+    let single = columns.iter().filter(|c| c.attrs.flag("unique")).map(|c| vec![c.name.clone()]);
+    Tab {
+        name: name.to_owned(),
+        schema: t.keys.get("schema").map(str::to_owned),
+        description: t.keys.get("description").map(str::to_owned),
+        primary_key: t.primary_key.clone(),
+        unique: t.unique.iter().cloned().chain(single).collect(),
+        index: t.index.clone(),
+        foreign_keys: (t.foreign_keys.iter())
+            .map(|f| Fk {
+                columns: f.columns.clone(),
+                table: f.table.clone(),
+                target: f.target.clone(),
+                on_delete: f.on_delete.as_deref().unwrap_or_default().replace('-', " "),
+            })
+            .collect(),
+        columns,
+        notes,
+    }
+}
+
+/// Is a `# sql-` line of this dialect for this target? Versions count when both have one.
+pub fn matches(written: &str, target: &str) -> bool {
+    let version = |d: &str| d.split_once('-').map(|(_, v)| v.to_owned()).filter(|v| !v.is_empty());
+    let same = match (version(written), version(target)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    base_of(written) == base_of(target) && same
+}
+
+/// The SQL written in the file for a database, in the order to run it: `sql-pre-data`, `sql-post-data`, then the queries
+/// of `sql-dql`, which are no part of loading. `keyword`: only these lines. Scripts are read; nothing is run.
+pub fn sql_for(doc: &Doc, dialect: &str, keyword: Option<&str>) -> Result<Vec<String>> {
+    let all = ["sql-pre-data", "sql-post-data", "sql-dql"];
+    let of = |kind: &str| doc.sql.iter().filter(move |s| s.keyword == kind && matches(&s.dialect, dialect)).collect::<Vec<_>>();
+    all.iter().filter(|k| keyword.is_none_or(|only| only == **k)).flat_map(|k| of(k)).map(|s| statement(doc, s)).collect()
+}
+
+/// The SQL of a line, or of the script it names.
+fn statement(doc: &Doc, s: &Sql) -> Result<String> {
+    match &s.source {
+        SqlSource::Statement(text) => Ok(text.clone()),
+        SqlSource::Script(path) => {
+            let why = |what| DdlError(format!("line {}: the script {path} {what}", s.line));
+            let raw = doc.open(path).ok_or_else(|| why("cannot be read"))?;
+            let text = std::str::from_utf8(raw.strip_prefix(BOM).unwrap_or(&raw)).map_err(|_| why("is not UTF-8"))?;
+            Ok(text.trim().to_owned())
+        }
+    }
+}
+
+/// Everything that makes the tables of a file in a database: `postgres`, `mysql`, or with a version, `postgres-17`.
+pub fn script(doc: &Doc, dialect: &str) -> Result<Script> {
+    static CREATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\Acreate\s+table\b").expect("a regular expression"));
+    let db = base_of(dialect);
+    let Some(rules) = RULES.get(db) else {
+        return refuse(format!("no rules for {dialect}; there are rules for {}", dialects().collect::<Vec<_>>().join(", ")));
+    };
+    let mut out = Script::default();
+    let (mut own, mut last): (IndexMap<usize, Vec<String>>, Vec<String>) = (IndexMap::new(), Vec::new());
+    for s in doc.sql.iter().filter(|s| s.keyword != "sql-dql" && matches(&s.dialect, dialect)) {
+        let sql = statement(doc, s)?.trim_end_matches([';', ' ', '\n']).to_owned();
+        match s.table {
+            _ if s.keyword == "sql-post-data" => last.push(sql),
+            Some(t) if CREATE.is_match(&sql) => own.entry(t).or_default().push(sql),
+            _ => out.before.push(sql),
+        }
+    }
+    let mut all = Vec::new();
+    for t in &doc.tables {
+        match &t.name {
+            Some(n) => all.push(table(t, n)),
+            None if own.contains_key(&t.position) => {}
+            None => return refuse(format!("table {} has no name: write # table name=…", t.position)),
+        }
+    }
+    let position = |name: &str| doc.table(name).map_or(usize::MAX, |t| t.position);
+    let made: HashSet<String> = all.iter().filter(|t| own.contains_key(&position(&t.name))).map(|t| t.name.clone()).collect();
+    let mut foreign_keys = Vec::new();
+    for t in ordered(all, rules, &made) {
+        out.order.push(t.name.clone());
+        if let Some(sql) = own.shift_remove(&position(&t.name)) {
+            out.before.extend(sql);
+            out.notes.push(format!("{}: made by the SQL in the file", t.name));
+            continue;
+        }
+        let mut c = create(&t, db, rules)?;
+        out.before.append(&mut c.before);
+        out.after.append(&mut c.after);
+        foreign_keys.append(&mut c.foreign_keys);
+        out.notes.extend(c.notes.iter().map(|n| format!("{}: {n}", t.name)));
+    }
+    out.before.extend(own.into_values().flatten()); // tables without a name
+    out.after.append(&mut foreign_keys);
+    out.after.append(&mut last);
+    out.notes.extend_from_slice(&rules.warnings);
+    Ok(out)
+}
