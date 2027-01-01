@@ -30,7 +30,7 @@ id;placed;amount;customer
 ## Install
 
 ```sh
-cargo add txtab@1.0.0-beta.1
+cargo add txtab@1.0.0-beta.2
 ```
 
 It needs Rust 1.89 or later.

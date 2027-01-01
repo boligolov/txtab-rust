@@ -17,7 +17,7 @@ A CSV tells you the rows. It doesn't tell you whether `amount` is in dollars, wh
 **With Rust** 1.89 or later:
 
 ```sh
-cargo install txtab-cli --version 1.0.0-beta.1
+cargo install txtab-cli --version 1.0.0-beta.2
 ```
 
 Then `txtab --help` lists the commands, and `txtab pack --help` explains one of them.
