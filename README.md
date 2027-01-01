@@ -4,6 +4,10 @@ Rust library for **Text Tables** (`.txtab`), CSV that describes itself. It reads
 
 The [`txtab` command line](cli/README.md) is here too. It has the drivers, and works on top of the library.
 
+```sh
+cargo add txtab@1.0.0-beta.1
+```
+
 ## Read and check
 
 ```rust

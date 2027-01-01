@@ -3,7 +3,7 @@
 The command line for **Text Tables** (`.txtab`), CSV that describes itself.
 
 ```sh
-cargo install --path cli        # from the root of this repository
+cargo install txtab-cli --version 1.0.0-beta.1
 ```
 
 | Command | |

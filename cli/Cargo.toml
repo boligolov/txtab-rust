@@ -22,7 +22,7 @@ postgres-native-tls = "0.5.3"
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 sha1 = "0.11.0"
 sha2 = "0.11.3"
-txtab = { path = "..", version = "1.0.0-dev" }
+txtab = { path = "..", version = "1.0.0-beta.1" }
 
 # a static program for any Linux: OpenSSL is inside it
 [target.'cfg(target_env = "musl")'.dependencies]

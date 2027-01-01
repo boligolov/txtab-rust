@@ -1695,7 +1695,7 @@ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "txtab"
-version = "1.0.0-dev"
+version = "1.0.0-beta.1"
 dependencies = [
  "encoding_rs",
  "indexmap",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "txtab-cli"
-version = "1.0.0-dev"
+version = "1.0.0-beta.1"
 dependencies = [
  "clap",
  "md-5",
