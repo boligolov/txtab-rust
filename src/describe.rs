@@ -98,6 +98,12 @@ fn infer<'a>(values: impl Iterator<Item = &'a str>) -> (Option<&'static str>, Op
 /// The text of a `.txtab` for a CSV file next to it, called `file_name`. The encoding is UTF-8 when it is not given;
 /// the delimiter (a character, or `comma`, `tab`, `semicolon`, `pipe`) is guessed.
 pub fn describe(data: &[u8], file_name: &str, encoding: Option<&str>, delim: Option<&str>) -> Result<String, WriteError> {
+    Ok(format!("# texttables=1\n{}", describe_table(data, file_name, encoding, delim, &mut HashSet::new())?))
+}
+
+/// The same without the first line, for a `.txtab` that describes several files. The name of the table is not one of
+/// `used`, and is added there.
+pub fn describe_table(data: &[u8], file_name: &str, encoding: Option<&str>, delim: Option<&str>, used: &mut HashSet<String>) -> Result<String, WriteError> {
     let label = encoding.unwrap_or("utf-8");
     let Some(found) = decode_as(data, label) else { return refuse(format!("the encoding {label} is not known")) };
     let Some(text) = found.text else { return refuse(format!("not {label}: name the encoding")) };
@@ -128,10 +134,10 @@ pub fn describe(data: &[u8], file_name: &str, encoding: Option<&str>, delim: Opt
         Ok(format!("# {keyword}{keys}\n"))
     };
     let stem = file_name.rsplit_once('.').map_or(file_name, |(s, _)| s);
-    let table = identifier(stem, &mut HashSet::new());
+    let table = identifier(stem, used);
     let count = rows.len().to_string();
-    let mut out = "# texttables=1\n".to_owned();
-    out += &line("table", &[("name", Some(&table)), ("reference", Some(file_name)), ("delim", Some(delim)), ("encoding", encoding), ("rows", Some(&count))])?;
+    let mut out =
+        line("table", &[("name", Some(&table)), ("reference", Some(file_name)), ("delim", Some(delim)), ("encoding", encoding), ("rows", Some(&count))])?;
     let mut used = HashSet::new();
     for (i, h) in header.iter().enumerate() {
         let name = identifier(h, &mut used);

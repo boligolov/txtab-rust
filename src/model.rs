@@ -33,6 +33,8 @@ pub struct Doc {
     pub sql: Vec<Sql>,
     pub(crate) files: Arc<dyn Files>,
     pub(crate) ext_lines: Vec<ExtLine>,
+    /// The lines of the file block as written, without the `# `, and their numbers.
+    pub(crate) lines: Vec<(usize, String)>,
 }
 
 impl Default for Doc {
@@ -49,6 +51,7 @@ impl Default for Doc {
             sql: Vec::new(),
             files: Arc::new(NoFiles),
             ext_lines: Vec::new(),
+            lines: Vec::new(),
         }
     }
 }
@@ -149,9 +152,13 @@ pub struct Table {
     pub links: IndexMap<String, Vec<Option<String>>>,
 
     pub(crate) by_name: bool,
+    /// The reader was asked for less than all of the data.
+    pub(crate) partial: bool,
     pub(crate) markers: Vec<String>,
     pub(crate) readers: Vec<FieldReader>,
     pub(crate) ext_lines: Vec<ExtLine>,
+    /// Comments, and the lines of its block without columns and notes, as in [`Doc`].
+    pub(crate) lines: Vec<(usize, String)>,
     /// Lines of the `# unique` lines in `unique`.
     pub(crate) set_lines: HashMap<Vec<String>, usize>,
 }

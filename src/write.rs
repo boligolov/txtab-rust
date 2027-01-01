@@ -3,19 +3,21 @@
 //! The records of a table are read twice, first to see what the data needs (a null marker, escapes, another type), then
 //! to write them, so a table of any size takes no memory.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::fs::File;
-use std::io::{self, BufWriter, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::io::{self, BufReader, BufWriter, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
-use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
 
 use crate::archive;
 use crate::attrs::Attrs;
 use crate::model::Record;
+use crate::parse::BOM;
 use crate::types::Type;
 use crate::vocab::{CORE, SQL_TYPE};
 
@@ -248,95 +250,228 @@ fn line<'v>(out: &mut dyn Write, keyword: &str, keys: impl Iterator<Item = (&'v 
 
 /// Writes a file; `lines` are system lines of the file block, without the `# `. Returns the number of records of each table.
 pub fn write(out: &mut dyn Write, tables: &mut [NewTable], lines: &[&str]) -> Result<Vec<usize>> {
-    let mut counts = Vec::new();
+    head(out, lines)?;
+    tables.iter_mut().map(|t| table(out, t)).collect()
+}
+
+fn head(out: &mut dyn Write, lines: &[&str]) -> Result<()> {
     out.write_all(b"# texttables=1\n")?;
-    for s in lines {
+    lines.iter().try_for_each(|s| system(out, s))
+}
+
+/// The lines of a table: the number of its records, and how each column is written.
+fn block(out: &mut dyn Write, t: &mut NewTable, by_column: bool) -> Result<(usize, Vec<Plan>)> {
+    if let Some(k) = OWN.iter().find(|k| t.keys.has(k)) {
+        return refuse(format!("{}: {k}= is up to the writer", t.name));
+    }
+    let (count, plans) = look(t)?;
+    let mut keys = Attrs::new().with("name", &t.name).with("rows", count.to_string());
+    for (k, v) in t.keys.iter() {
+        keys.set_all(k, v.to_vec());
+    }
+    if by_column {
+        keys.set("reference", format!("{}/", t.name));
+        keys.set("storage", "columns");
+        // the values need none, but aggregates are written like a record
+        keys.set("delim", "semicolon");
+    }
+    line(out, "table", keys.iter().flat_map(|(k, all)| all.iter().map(move |v| (k, v))))?;
+    for c in &t.columns {
+        let is_type = |k: &str| CORE.dialect_of_type(k).is_some();
+        let others = c.keys().filter(|k| !ORDER.contains(k) && !is_type(k));
+        let ordered = ORDER.into_iter().flat_map(|o| if o == SQL_TYPE { c.keys().filter(|k| is_type(k)).collect() } else { vec![o] });
+        let flag = |k: &str| CORE.lines["column"].keys.get(k).is_some_and(|d| d.kind == "flag");
+        let written = ordered.chain(others).flat_map(|k| c.all(k).iter().map(move |v| (k, v)));
+        line(out, "column", written.filter(|(k, v)| !(flag(k) && *v == "0")))?;
+    }
+    for s in &t.lines {
         system(out, s)?;
     }
-    for t in tables {
-        if let Some(k) = OWN.iter().find(|k| t.keys.has(k)) {
-            return refuse(format!("{}: {k}= is up to the writer", t.name));
-        }
-        let (count, plans) = look(t)?;
-        let mut keys = Attrs::new().with("name", &t.name).with("rows", count.to_string());
-        for (k, v) in t.keys.iter() {
-            keys.set_all(k, v.to_vec());
-        }
-        line(out, "table", keys.iter().flat_map(|(k, all)| all.iter().map(move |v| (k, v))))?;
-        for c in &t.columns {
-            let is_type = |k: &str| CORE.dialect_of_type(k).is_some();
-            let others = c.keys().filter(|k| !ORDER.contains(k) && !is_type(k));
-            let ordered = ORDER.into_iter().flat_map(|o| if o == SQL_TYPE { c.keys().filter(|k| is_type(k)).collect() } else { vec![o] });
-            let flag = |k: &str| CORE.lines["column"].keys.get(k).is_some_and(|d| d.kind == "flag");
-            let written = ordered.chain(others).flat_map(|k| c.all(k).iter().map(move |v| (k, v)));
-            line(out, "column", written.filter(|(k, v)| !(flag(k) && *v == "0")))?;
-        }
-        for s in &t.lines {
-            system(out, s)?;
-        }
-        let alone = t.columns.len() == 1;
-        let header = t.columns.iter().map(|c| {
-            let cell = c.get("title").or(c.get("name")).unwrap_or_default();
-            // the only cell with a comma in it would look like a forgotten delimiter
-            if alone && cell.contains(&CORE.native.delim_suspects[..]) { Ok(quote(cell, '"')) } else { field(cell, alone, ';', Some('"')) }
-        });
-        writeln!(out, "{}", header.collect::<Result<Vec<_>>>()?.join(";"))?;
-        let mut written = 0;
-        t.rows.rows(&mut |r| {
-            written += 1;
-            for (i, (v, p)) in r.iter().zip(&plans).enumerate() {
-                if i > 0 {
-                    out.write_all(b";")?;
-                }
-                let text = match v {
-                    None => field(&p.null, alone, ';', Some('"')),
-                    Some(v) if p.breaks => field(&escape(v), alone, ';', Some('"')),
-                    Some(v) => field(v, alone, ';', Some('"')),
-                };
-                out.write_all(text?.as_bytes())?;
+    Ok((count, plans))
+}
+
+/// Returns the number of records.
+fn table(out: &mut dyn Write, t: &mut NewTable) -> Result<usize> {
+    let (count, plans) = block(out, t, false)?;
+    let alone = t.columns.len() == 1;
+    let header = t.columns.iter().map(|c| {
+        let cell = c.get("title").or(c.get("name")).unwrap_or_default();
+        // the only cell with a comma in it would look like a forgotten delimiter
+        if alone && cell.contains(&CORE.native.delim_suspects[..]) { Ok(quote(cell, '"')) } else { field(cell, alone, ';', Some('"')) }
+    });
+    writeln!(out, "{}", header.collect::<Result<Vec<_>>>()?.join(";"))?;
+    let mut written = 0;
+    t.rows.rows(&mut |r| {
+        written += 1;
+        for (i, (v, p)) in r.iter().zip(&plans).enumerate() {
+            if i > 0 {
+                out.write_all(b";")?;
             }
-            Ok(out.write_all(b"\n")?)
-        })?;
-        if written != count {
-            return refuse(format!("{}: the data changed while it was read", t.name));
+            let text = match v {
+                None => field(&p.null, alone, ';', Some('"')),
+                Some(v) if p.breaks => field(&escape(v), alone, ';', Some('"')),
+                Some(v) => field(v, alone, ';', Some('"')),
+            };
+            out.write_all(text?.as_bytes())?;
         }
-        counts.push(count);
+        Ok(out.write_all(b"\n")?)
+    })?;
+    if written != count {
+        return refuse(format!("{}: the data changed while it was read", t.name));
     }
-    Ok(counts)
+    Ok(count)
+}
+
+/// Threads that compress columns.
+const THREADS: usize = 4;
+
+fn broken(e: zip::result::ZipError) -> WriteError {
+    WriteError::Io(e.into())
+}
+
+fn options(size: usize) -> SimpleFileOptions {
+    SimpleFileOptions::default().large_file(size >= u32::MAX as usize)
+}
+
+/// Writes the lines of a table into `out` and its columns into `files`, each as a file. Returns the number of records.
+fn table_by_column(out: &mut dyn Write, files: &mut ZipWriter<BufWriter<File>>, t: &mut NewTable) -> Result<usize> {
+    let (count, plans) = block(out, t, true)?;
+    let mut columns = vec![Vec::new(); t.columns.len()];
+    let mut written = 0;
+    t.rows.rows(&mut |r| {
+        written += 1;
+        for ((v, p), c) in r.iter().zip(&plans).zip(&mut columns) {
+            let text = match v {
+                None => Cow::Borrowed(&p.null[..]),
+                Some(v) if p.breaks => Cow::Owned(escape(v)),
+                Some(v) => Cow::Borrowed(*v),
+            };
+            if c.is_empty() && text.starts_with('\u{feff}') {
+                c.extend_from_slice(BOM); // else the value would lose its own
+            }
+            c.extend_from_slice(text.as_bytes());
+            c.push(b'\n');
+        }
+        Ok(())
+    })?;
+    if written != count {
+        return refuse(format!("{}: the data changed while it was read", t.name));
+    }
+    let digits = columns.len().saturating_sub(1).to_string().len().max(2);
+    let name = |i: usize| format!("{}/{i:0digits$}-{}.col", t.name, t.columns[i].get("name").unwrap_or_default());
+    // each column is compressed into an archive of its own, and goes from there as it is
+    let pack = |i: usize, data: &[u8]| -> Result<Vec<u8>> {
+        let mut z = ZipWriter::new(Cursor::new(Vec::new()));
+        z.start_file(name(i), options(data.len())).map_err(broken)?;
+        z.write_all(data)?;
+        Ok(z.finish().map_err(broken)?.into_inner())
+    };
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from).min(THREADS).min(columns.len());
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            let Some(data) = columns.get(i) else { return done };
+            done.push((i, pack(i, data)));
+        }
+    };
+    let mut packed: Vec<(usize, Result<Vec<u8>>)> = std::thread::scope(|s| {
+        let all: Vec<_> = (0..threads).map(|_| s.spawn(work)).collect();
+        all.into_iter().flat_map(|t| t.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
+    });
+    packed.sort_by_key(|p| p.0);
+    for (_, one) in packed {
+        let mut one = ZipArchive::new(Cursor::new(one?)).map_err(broken)?;
+        files.raw_copy_file(one.by_index_raw(0).map_err(broken)?).map_err(broken)?;
+    }
+    Ok(count)
 }
 
 /// Writes a `.txtab`, or a `.txtab.zip`. The file appears when it is complete: a failure leaves what was there.
 pub fn write_file(path: impl AsRef<Path>, tables: &mut [NewTable], lines: &[&str]) -> Result<Vec<usize>> {
-    let path = path.as_ref();
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
-    let lower = name.to_ascii_lowercase();
-    let zipped = lower.ends_with(".zip");
-    let main = if zipped { &name[..name.len() - 4] } else { name };
-    if !main.to_ascii_lowercase().ends_with(".txtab") {
-        return refuse(format!("{name}: the name has to end with .txtab or .txtab.zip"));
-    }
-    let body = Temporary::next_to(path);
-    let mut out = BufWriter::new(File::create_new(&body.0)?);
-    let counts = write(&mut out, tables, lines)?;
-    out.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
-    if !zipped {
-        std::fs::rename(&body.0, path)?;
-        return Ok(counts);
-    }
-    let packed = Temporary::next_to(path);
-    let data = std::fs::read(&body.0)?;
-    let broken = |e: zip::result::ZipError| WriteError::Io(e.into());
-    let mut z = ZipWriter::new(BufWriter::new(File::create_new(&packed.0)?));
-    z.start_file(main, SimpleFileOptions::default().large_file(data.len() >= u32::MAX as usize)).map_err(broken)?;
-    z.write_all(&data)?;
-    z.set_raw_comment(archive::comment(&data, usize::from(u16::MAX)).into()).map_err(broken)?;
-    z.finish().map_err(broken)?.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
-    std::fs::rename(&packed.0, path)?;
+    let mut file = Writer::new(path, lines)?;
+    let counts = tables.iter_mut().map(|t| file.table(t)).collect::<Result<_>>()?;
+    file.finish()?;
     Ok(counts)
 }
 
+/// Writes a file as [`write_file`] does, one table at a time, so that not all of them have to be in memory.
+pub struct Writer {
+    // closed before the file is removed
+    out: BufWriter<File>,
+    body: Temporary,
+    path: PathBuf,
+    /// The name of the main file in an archive.
+    zipped: Option<String>,
+    /// The files of the columns, until the main file is complete.
+    columns: Option<(ZipWriter<BufWriter<File>>, Temporary)>,
+}
+
+impl Writer {
+    /// `lines` are system lines of the file block, without the `# `.
+    pub fn new(path: impl AsRef<Path>, lines: &[&str]) -> Result<Self> {
+        let path = path.as_ref().to_owned();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let zipped = name.to_ascii_lowercase().ends_with(".zip");
+        let main = if zipped { &name[..name.len() - 4] } else { name };
+        if !main.to_ascii_lowercase().ends_with(".txtab") {
+            return refuse(format!("{name}: the name has to end with .txtab or .txtab.zip"));
+        }
+        let zipped = zipped.then(|| main.to_owned());
+        let body = Temporary::next_to(&path);
+        let mut out = BufWriter::new(File::create_new(&body.0)?);
+        head(&mut out, lines)?;
+        Ok(Self { out, body, path, zipped, columns: None })
+    }
+
+    /// The next tables are stored by column, so that a reader of some columns opens only these. Only in a `.txtab.zip`.
+    /// The data of a table has to fit in memory.
+    pub fn by_column(mut self) -> Result<Self> {
+        if self.zipped.is_none() {
+            return refuse("tables are stored by column only in a .txtab.zip");
+        }
+        if self.columns.is_none() {
+            let files = Temporary::next_to(&self.path);
+            self.columns = Some((ZipWriter::new(BufWriter::new(File::create_new(&files.0)?)), files));
+        }
+        Ok(self)
+    }
+
+    /// Adds a table. Returns the number of its records. After an error the file cannot be finished.
+    pub fn table(&mut self, t: &mut NewTable) -> Result<usize> {
+        match &mut self.columns {
+            // a table without columns has nothing to store
+            Some((files, _)) if !t.columns.is_empty() => table_by_column(&mut self.out, files, t),
+            _ => table(&mut self.out, t),
+        }
+    }
+
+    /// The file appears. Without this call nothing is left.
+    pub fn finish(self) -> Result<()> {
+        let Self { out, body, path, zipped, columns } = self;
+        out.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+        let Some(main) = zipped else { return Ok(std::fs::rename(&body.0, path)?) };
+        let packed = Temporary::next_to(&path);
+        let data = std::fs::read(&body.0)?;
+        let mut z = ZipWriter::new(BufWriter::new(File::create_new(&packed.0)?));
+        z.start_file(main, options(data.len())).map_err(broken)?;
+        z.write_all(&data)?;
+        if let Some((files, place)) = columns {
+            files.finish().map_err(broken)?.into_inner().map_err(io::IntoInnerError::into_error)?;
+            let mut files = ZipArchive::new(BufReader::new(File::open(&place.0)?)).map_err(broken)?;
+            for i in 0..files.len() {
+                z.raw_copy_file(files.by_index_raw(i).map_err(broken)?).map_err(broken)?;
+            }
+        }
+        z.set_raw_comment(archive::comment(&data, usize::from(u16::MAX)).into()).map_err(broken)?;
+        z.finish().map_err(broken)?.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+        Ok(std::fs::rename(&packed.0, path)?)
+    }
+}
+
 /// A file that is gone when it is not needed any more.
-struct Temporary(std::path::PathBuf);
+struct Temporary(PathBuf);
 
 impl Temporary {
     fn next_to(path: &Path) -> Self {

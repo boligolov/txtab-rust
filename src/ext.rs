@@ -327,7 +327,7 @@ pub(crate) fn apply(doc: &mut Doc, names: &[&'static str]) {
         }
     }
     for t in &mut doc.tables {
-        if on("links") {
+        if on("links") && !t.partial {
             t.links = links(t, report);
         }
         let mut formats = Vec::new();
@@ -343,7 +343,7 @@ pub(crate) fn apply(doc: &mut Doc, names: &[&'static str]) {
         }
         let mut limits = Vec::new();
         let cols: Vec<Col> = t.columns.iter().zip(formats).map(|(c, f)| Col::new(t, c, f)).collect();
-        if on("sizes") {
+        if on("sizes") && !t.partial {
             sizes(t, report);
         }
         if on("constraints") {
@@ -351,7 +351,9 @@ pub(crate) fn apply(doc: &mut Doc, names: &[&'static str]) {
         }
         if on("analytics") {
             orders(t, &cols, report);
-            t.aggregates = aggregates(t, &cols, report);
+            if !t.partial {
+                t.aggregates = aggregates(t, &cols, report);
+            }
         }
         for (c, limits) in t.columns.iter_mut().zip(limits) {
             c.limits = limits;

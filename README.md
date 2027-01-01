@@ -18,7 +18,7 @@ let unit = orders.column("amount").unwrap().attrs.get("unit");   // Some("USD")
 for amount in orders.values("amount").unwrap() { /* Option<&str>, None is null */ }
 ```
 
-`doc.ok()` says that the file was read, `doc.verified()` that nothing in it breaks its own description. Values stay text, as they are written. `Reader` reads bytes, with the extensions you choose, and with files that are not on a disk: implement `Files`.
+`doc.ok()` says that the file was read, `doc.verified()` that nothing in it breaks its own description. Values stay text, as they are written. `Reader` reads bytes, with the extensions you choose, and with files that are not on a disk: implement `Files`. `Reader::new().without_data()` reads the description and the header rows only, and `only(…)` some tables and columns.
 
 ## Write
 
@@ -35,7 +35,7 @@ orders.keys.set("primary-key", "id");
 txtab::write_file("orders.txtab", &mut [orders], &["meta-source crm export"])?;
 ```
 
-Null markers, escapes and quotes are chosen by the data. For data that does not fit in memory, such as the result of a query, implement `Rows`.
+Null markers, escapes and quotes are chosen by the data. For data that does not fit in memory, such as the result of a query, implement `Rows`. `Writer` writes one table at a time, and stores tables by column after `by_column()`. `doc.into_tables(…)` and `doc.file_lines()` give what was read in the form for writing, to put several files into one.
 
 ## Change
 

@@ -72,6 +72,13 @@ impl Files for Archive {
         self.inner.lock().ok()?.read(index).ok()
     }
 
+    fn start(&self, path: &str, length: usize) -> Option<Vec<u8>> {
+        let index = *self.names.get(path)?;
+        let (mut inner, mut out) = (self.inner.lock().ok()?, Vec::new());
+        inner.zip.by_index(index).ok()?.take(length as u64).read_to_end(&mut out).ok()?;
+        Some(out)
+    }
+
     fn list(&self, directory: &str) -> Vec<String> {
         let prefix = if directory.is_empty() { String::new() } else { format!("{directory}/") };
         let mut out: Vec<String> = self.names.keys().filter_map(|n| n.strip_prefix(&prefix)).map(str::to_owned).collect();
@@ -175,14 +182,18 @@ pub(crate) fn storage(keys: &Attrs) -> Storage {
     out
 }
 
-/// The records of a table that is stored by column, the header row first. None: it is stored by row.
-pub(crate) fn columns(files: &dyn Files, t: &mut Table, doc: &mut Doc) -> Result<Option<Vec<Vec<String>>>, Diagnostic> {
+/// Files of a column by their first record.
+type Sections = Vec<(usize, String)>;
+
+/// The records of a table that is stored by column, the header row first. None: it is stored by row. `pick`: only these
+/// columns, in this order; the files of others are not opened. Without `data`: the header row only.
+pub(crate) fn columns(files: &dyn Files, t: &mut Table, doc: &mut Doc, data: bool, pick: Option<&[usize]>) -> Result<Option<Vec<Vec<String>>>, Diagnostic> {
     let Storage { columns: true, section, .. } = storage(&t.keys) else { return Ok(None) };
     let reference = t.reference.clone().unwrap_or_default();
     let directory = resolve(&reference);
     (t.by_name, t.read) = (true, false);
     // name of a column file, without .col → its sections by their first record
-    let mut found: BTreeMap<String, Vec<(usize, String)>> = BTreeMap::new();
+    let mut found: BTreeMap<String, Sections> = BTreeMap::new();
     for path in files.list(&directory) {
         let parts: Vec<&str> = path.split('/').collect();
         let (name, start) = match (section, &parts[..]) {
@@ -194,9 +205,30 @@ pub(crate) fn columns(files: &dyn Files, t: &mut Table, doc: &mut Doc) -> Result
         };
         found.entry(name.to_owned()).or_default().push((start, path.clone()));
     }
-    let mut columns: Vec<(usize, String, Vec<String>)> = Vec::new();
+    if found.is_empty() {
+        doc.report("reference-not-found", t.line, reference);
+        return Ok(Some(Vec::new()));
+    }
+    let mut names: Vec<(usize, String, Sections)> = Vec::new();
+    for (name, sections) in found {
+        let (index, name) = name.split_once('-').unwrap_or((&name, ""));
+        names.push((uint(index), name.to_owned(), sections));
+    }
+    names.sort_by_key(|c| c.0);
+    if names.iter().enumerate().any(|(i, c)| c.0 != i) {
+        doc.report("storage-mismatch", t.line, reference);
+        return Ok(Some(Vec::new()));
+    }
+    if !data {
+        // without a header row, a record that is not kept tells the width
+        return Ok(Some(vec![names.into_iter().map(|c| c.1).collect()]));
+    }
+    if let Some(pick) = pick {
+        names = pick.iter().filter_map(|p| names.get(*p).cloned()).collect();
+    }
+    let mut columns: Vec<(String, Vec<String>)> = Vec::new();
     let mut fits = true;
-    for (name, mut sections) in found {
+    for (_, name, mut sections) in names {
         sections.sort();
         let mut values: Vec<String> = Vec::new();
         for (k, (start, path)) in sections.into_iter().enumerate() {
@@ -218,22 +250,16 @@ pub(crate) fn columns(files: &dyn Files, t: &mut Table, doc: &mut Doc) -> Result
                 fits &= k.checked_mul(n) == Some(start) && before == start && values.len() - before <= n;
             }
         }
-        let (index, name) = name.split_once('-').unwrap_or((&name, ""));
-        columns.push((uint(index), name.to_owned(), values));
+        columns.push((name, values));
     }
-    if columns.is_empty() {
-        doc.report("reference-not-found", t.line, reference);
-        return Ok(Some(Vec::new()));
-    }
-    columns.sort_by_key(|c| c.0);
-    let rows = columns[0].2.len();
-    if !fits || columns.iter().enumerate().any(|(i, c)| c.0 != i || c.2.len() != rows) {
+    let rows = columns.first().map_or(0, |c| c.1.len());
+    if !fits || columns.iter().any(|c| c.1.len() != rows) {
         doc.report("storage-mismatch", t.line, reference);
         return Ok(Some(Vec::new()));
     }
     t.read = true;
-    let header = t.header.then(|| columns.iter().map(|c| c.1.clone()).collect());
-    let mut values: Vec<_> = columns.into_iter().map(|c| c.2.into_iter()).collect();
+    let header = t.header.then(|| columns.iter().map(|c| c.0.clone()).collect());
+    let mut values: Vec<_> = columns.into_iter().map(|c| c.1.into_iter()).collect();
     let records = (0..rows).map(|_| values.iter_mut().filter_map(Iterator::next).collect());
     Ok(Some(header.into_iter().chain(records).collect()))
 }

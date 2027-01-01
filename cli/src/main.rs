@@ -1,18 +1,19 @@
-//! The `txtab` command line: verify, peek, doc, ddl, dump, restore, describe, sum.
+//! The `txtab` command line: verify, peek, doc, ddl, dump, restore, describe, pack,
+//! extract, sum.
 
 mod connect;
+mod convert;
 mod dump;
 mod error;
 mod restore;
 mod sums;
 
-use std::collections::HashSet;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use txtab::{Doc, ddl};
+use txtab::{Doc, IndexMap, Reader, ddl};
 
 use error::{Fail, Result, fail};
 use sums::{Algorithm, base};
@@ -48,8 +49,12 @@ enum Command {
     Dump(Dump),
     /// Make the tables of a file in a database and fill them; never drops or changes a table
     Restore(Restore),
-    /// Write a .txtab that describes a CSV file next to it
+    /// Write a .txtab that describes CSV files next to it, without their data
     Describe(Describe),
+    /// Write CSV files and .txtab files, with their data, into one .txtab or .txtab.zip
+    Pack(Pack),
+    /// Write the tables of a file as CSV files
+    Extract(Extract),
     /// Write a checksum file for a file and those it refers to
     Sum {
         file: PathBuf,
@@ -128,8 +133,10 @@ struct Restore {
 
 #[derive(Args)]
 struct Describe {
-    file: PathBuf,
-    /// - is the screen; the name of the file with .txtab when not given
+    /// CSV files, patterns such as *.csv, or directories with .csv and .tsv files
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// One .txtab for all the files; - is the screen. When not given, each file gets its own: orders.csv, orders.txtab
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// utf-8 when not given
@@ -143,6 +150,56 @@ struct Describe {
     force: bool,
 }
 
+#[derive(Args)]
+struct Pack {
+    /// CSV files, .txtab and .txtab.zip files, patterns such as *.csv, or directories with .csv and .tsv files. The
+    /// description of orders.csv is taken from orders.txtab next to it, and guessed when there is none
+    #[arg(required = true)]
+    files: Vec<PathBuf>,
+    /// A .txtab, or a .txtab.zip
+    #[arg(short, long)]
+    output: PathBuf,
+    /// Store the tables by column: extract -c then reads only the columns it needs. Only in a .txtab.zip
+    #[arg(long)]
+    columns: bool,
+    /// Of the CSV files without a description; utf-8 when not given
+    #[arg(long)]
+    encoding: Option<String>,
+    /// Of the CSV files without a description: a character, or comma, tab, semicolon, pipe; guessed when not given
+    #[arg(long)]
+    delim: Option<String>,
+    /// Replace the file if it is there
+    #[arg(long)]
+    force: bool,
+    /// Of the checksum file: sha256 when not given; may repeat
+    #[arg(short, long)]
+    algorithm: Vec<Algorithm>,
+    /// No checksum file
+    #[arg(long, conflicts_with = "algorithm")]
+    no_sum: bool,
+}
+
+#[derive(Args)]
+struct Extract {
+    /// A .txtab, or a .txtab.zip
+    file: PathBuf,
+    /// The directory for the CSV files; the name of the file without .txtab when not given
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Only this table; may repeat
+    #[arg(short, long)]
+    table: Vec<String>,
+    /// Only these columns, in this order: id,amount of the only table or that of -t, orders.id of any; may repeat
+    #[arg(short, long, value_delimiter = ',')]
+    column: Vec<String>,
+    /// A character, or comma, tab, semicolon, pipe
+    #[arg(long, default_value = "comma")]
+    delim: String,
+    /// Replace files that are there
+    #[arg(long)]
+    force: bool,
+}
+
 fn main() -> ExitCode {
     let done = match Cli::parse().command {
         Command::Verify { files } => verify(&files),
@@ -152,6 +209,8 @@ fn main() -> ExitCode {
         Command::Dump(a) => make_dump(&a),
         Command::Restore(a) => make_restore(&a),
         Command::Describe(a) => describe(&a),
+        Command::Pack(a) => make_pack(&a),
+        Command::Extract(a) => make_extract(&a),
         Command::Sum { file, algorithm } => sum(&file, &algorithm),
     };
     match done {
@@ -209,7 +268,11 @@ fn at(path: &Path, e: impl std::fmt::Display) -> Fail {
 
 /// The file, if it can be read to its end.
 fn opened(path: &Path) -> Result<Doc> {
-    let doc = txtab::load(path).map_err(|e| at(path, e))?;
+    opened_with(&Reader::new(), path)
+}
+
+fn opened_with(reader: &Reader, path: &Path) -> Result<Doc> {
+    let doc = reader.load(path).map_err(|e| at(path, e))?;
     match &doc.error {
         Some(e) => Err(at(path, e)),
         None if !doc.recognized => Err(at(path, "not a Text Tables file")),
@@ -217,10 +280,27 @@ fn opened(path: &Path) -> Result<Doc> {
     }
 }
 
+/// Notes that say the same of many columns are one line.
 fn tell(notes: &[String]) {
-    let mut told = HashSet::new();
-    for n in notes.iter().filter(|n| told.insert(*n)) {
-        eprintln!("note: {n}");
+    const FEW: usize = 3;
+    let mut groups: IndexMap<&str, IndexMap<String, ()>> = IndexMap::new();
+    for n in notes {
+        let mut parts = n.splitn(3, ": ");
+        let (text, place) = match (parts.next(), parts.next(), parts.next()) {
+            (Some(t), Some(c), Some(text)) if !t.contains(' ') && !c.contains(' ') => (text, format!("{t}.{c}")),
+            _ => (&n[..], String::new()),
+        };
+        groups.entry(text).or_default().insert(place, ());
+    }
+    for (text, places) in &groups {
+        if places.len() > FEW {
+            let some: Vec<&str> = places.keys().take(FEW).map(String::as_str).collect();
+            eprintln!("note: {text}: {} and {} more", some.join(", "), places.len() - FEW);
+            continue;
+        }
+        for p in places.keys() {
+            eprintln!("note: {}{text}", if p.is_empty() { String::new() } else { format!("{}: ", p.replacen('.', ": ", 1)) });
+        }
     }
 }
 
@@ -296,7 +376,10 @@ fn peek(path: &Path) -> Result<u8> {
 }
 
 fn document(path: &Path, to: Option<&Path>, title: Option<String>) -> Result<u8> {
-    let doc = opened(path)?;
+    let mut doc = opened_with(&Reader::new().without_data(), path)?;
+    if doc.tables.iter().any(|t| !t.read && t.rows.is_none()) {
+        doc = opened(path)?; // to count the records
+    }
     let name = base(path);
     let name = name.strip_suffix(".zip").unwrap_or(&name);
     let title = title.unwrap_or_else(|| name.strip_suffix(".txtab").unwrap_or(name).to_owned());
@@ -305,7 +388,10 @@ fn document(path: &Path, to: Option<&Path>, title: Option<String>) -> Result<u8>
 }
 
 fn make_ddl(a: &Ddl) -> Result<u8> {
-    let doc = opened(&a.file)?;
+    let mut doc = if a.data { opened(&a.file)? } else { opened_with(&Reader::new().without_data(), &a.file)? };
+    if !a.data && doc.tables.iter().flat_map(|t| &t.columns).any(|c| c.attrs.flag("identity")) {
+        doc = opened(&a.file)?; // new records are numbered from the last one on
+    }
     let make = if a.schemas { ddl::script_in_schemas } else { ddl::script };
     let script = make(&doc, &a.dialect).map_err(|e| at(&a.file, e))?;
     output(a.output.as_deref(), |out| {
@@ -346,8 +432,13 @@ fn make_dump(a: &Dump) -> Result<u8> {
     for (what, n) in source.left_out() {
         eprintln!("not in the file: {what}{}", if n > 1 { format!(" ({n})") } else { String::new() });
     }
-    let chosen = if a.no_sum { Vec::new() } else { algorithms(&a.algorithm) };
-    for old in Algorithm::ALL.into_iter().filter(|o| a.force && !chosen.contains(o)) {
+    write_sums(path, &a.algorithm, a.no_sum, a.force)
+}
+
+/// The checksum files of a file that was just written.
+fn write_sums(path: &Path, asked: &[Algorithm], none: bool, force: bool) -> Result<u8> {
+    let chosen = if none { Vec::new() } else { algorithms(asked) };
+    for old in Algorithm::ALL.into_iter().filter(|o| force && !chosen.contains(o)) {
         let file = old.file_of(path);
         if file.is_file() {
             eprintln!("{} is about the file that was here before", file.display());
@@ -391,27 +482,94 @@ fn make_restore(a: &Restore) -> Result<u8> {
     Ok(0)
 }
 
-fn describe(a: &Describe) -> Result<u8> {
-    let screen_only = a.output.as_deref() == Some(Path::new("-"));
-    let path = a.output.clone().unwrap_or_else(|| a.file.with_extension("txtab"));
-    let read = std::fs::read(&a.file).map_err(|e| at(&a.file, e))?;
+/// Writes the description of `files` into `path`, or to the screen.
+fn describe_into(a: &Describe, files: &[PathBuf], path: &Path) -> Result<()> {
+    let screen_only = path == Path::new("-");
     if !screen_only {
+        if !path.extension().is_some_and(|e| e.eq_ignore_ascii_case("txtab")) {
+            return Err(at(path, "the name of a description has to end with .txtab; txtab pack writes a .txtab.zip with the data"));
+        }
         if path.exists() && !a.force {
             return fail(format!("{} is there already; --force replaces it", path.display()));
         }
         let directory = |p: &Path| std::path::absolute(p).ok().and_then(|p| p.parent().and_then(|d| d.canonicalize().ok()));
-        if directory(&path).is_none() || directory(&path) != directory(&a.file) {
+        if directory(path).is_none() || files.iter().any(|f| directory(path) != directory(f)) {
             return fail("the description has to be in the directory of the file it describes");
         }
     }
-    let text = txtab::describe(&read, &base(&a.file), a.encoding.as_deref(), a.delim.as_deref()).map_err(|e| at(&a.file, e))?;
+    let text = convert::describe(files, a.encoding.as_deref(), a.delim.as_deref())?;
     if screen_only {
-        screen(|out| Ok(out.write_all(text.as_bytes())?))?;
-    } else {
-        std::fs::write(&path, text).map_err(|e| at(&path, e))?;
-        say(&path.display().to_string())?;
+        return screen(|out| Ok(out.write_all(text.as_bytes())?));
     }
-    Ok(0)
+    std::fs::write(path, text).map_err(|e| at(path, e))?;
+    say(&path.display().to_string())
+}
+
+fn describe(a: &Describe) -> Result<u8> {
+    let files = convert::expand(&a.files)?;
+    if let Some(path) = &a.output {
+        describe_into(a, &files, path)?;
+        return Ok(0);
+    }
+    let mut worst = 0;
+    for f in &files {
+        // one bad file does not stop the others
+        if let Err(e) = describe_into(a, std::slice::from_ref(f), &f.with_extension("txtab")) {
+            if files.len() == 1 || e.0.is_empty() {
+                return Err(e);
+            }
+            eprintln!("{e}");
+            worst = 1;
+        }
+    }
+    Ok(worst)
+}
+
+fn make_pack(a: &Pack) -> Result<u8> {
+    let path = &a.output;
+    if path.exists() && !a.force {
+        return fail(format!("{} is there already; --force replaces it", path.display()));
+    }
+    let done = convert::pack(&a.files, path, a.encoding.as_deref(), a.delim.as_deref(), a.columns)?;
+    say(&format!("{}: {} tables, {} records", path.display(), done.tables, done.records))?;
+    for s in done.left_out {
+        eprintln!("not in the file: {s}");
+    }
+    for s in &done.unresolved {
+        eprintln!("{}: {s}", path.display());
+    }
+    write_sums(path, &a.algorithm, a.no_sum, a.force)?;
+    Ok(u8::from(!done.unresolved.is_empty()))
+}
+
+fn make_extract(a: &Extract) -> Result<u8> {
+    let delim = convert::delimiter(&a.delim)?;
+    let mut choice = convert::Choice::new();
+    let mut reader = Reader::new();
+    if !(a.table.is_empty() && a.column.is_empty()) {
+        let doc = opened_with(&Reader::new().without_data(), &a.file)?;
+        choice = convert::choose(&doc, &a.table, &a.column).map_err(|e| at(&a.file, e))?;
+        reader = reader.only(choice.clone());
+    }
+    let doc = opened_with(&reader, &a.file)?;
+    let mut wrong: Vec<String> = doc.diagnostics.iter().filter(|d| d.fails_verify()).map(ToString::to_string).collect();
+    if a.column.is_empty() {
+        wrong.extend(sums::check(&a.file, &doc).1);
+    } else {
+        // this would read all of the file
+        for f in sums::files(&a.file) {
+            eprintln!("{f} was not checked: txtab verify does it");
+        }
+    }
+    let directory = a.output.clone().unwrap_or_else(|| convert::directory_for(&a.file));
+    for (path, records) in convert::extract(&doc, &directory, &choice, delim, a.force).map_err(|e| at(&a.file, e))? {
+        say(&format!("{}: {records} records", path.display()))?;
+    }
+    // what is there is written all the same
+    for w in &wrong {
+        eprintln!("{}: {w}", a.file.display());
+    }
+    Ok(u8::from(!wrong.is_empty()))
 }
 
 fn sum(path: &Path, asked: &[Algorithm]) -> Result<u8> {

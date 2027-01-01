@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::error::Diagnostic;
 use crate::files::{Directory, Files, NoFiles};
 use crate::model::Doc;
-use crate::parse::{BOM, parse_core};
+use crate::parse::{BOM, Wanted, parse_core};
 use crate::{archive, ext};
 
 /// The extensions of the specification.
@@ -51,6 +51,7 @@ pub fn peek(data: Vec<u8>) -> Result<Option<String>, Diagnostic> {
 pub struct Reader {
     extensions: Vec<&'static str>,
     files: Arc<dyn Files>,
+    wanted: Wanted,
 }
 
 impl Default for Reader {
@@ -61,7 +62,7 @@ impl Default for Reader {
 
 impl Reader {
     pub fn new() -> Self {
-        Self { extensions: EXTENSIONS.to_vec(), files: Arc::new(NoFiles) }
+        Self { extensions: EXTENSIONS.to_vec(), files: Arc::new(NoFiles), wanted: Wanted::All }
     }
 
     /// Only these extensions; keys and lines of the others are reported as unknown. Names that are not in
@@ -77,6 +78,26 @@ impl Reader {
         self
     }
 
+    /// Reads the description and the header rows, not the records: [`Table::read`](crate::Table::read) is false, and
+    /// [`Table::rows`](crate::Table::rows) is the number of records where the data is in the file itself. The data is not
+    /// checked, so the document is not for [`Doc::verified`].
+    pub fn without_data(mut self) -> Self {
+        self.wanted = Wanted::Nothing;
+        self
+    }
+
+    /// Reads the data of some tables only, all of it or some columns in the order they are given. Tables and columns are
+    /// numbered from 0 as they stand in the data: see [`Table::position`](crate::Table::position) and
+    /// [`Table::position_of`](crate::Table::position_of) of a document read [`without_data`](Self::without_data).
+    ///
+    /// A record has only these columns, and [`Column::position`](crate::Column::position) is the place in it; None for the
+    /// others. Of a table stored by column, only the files of these columns are opened. Keys and aggregates that need
+    /// more than what was read are not checked.
+    pub fn only(mut self, tables: impl IntoIterator<Item = (usize, Option<Vec<usize>>)>) -> Self {
+        self.wanted = Wanted::Some(tables.into_iter().collect());
+        self
+    }
+
     pub(crate) fn shared_files(mut self, files: Arc<dyn Files>) -> Self {
         self.files = files;
         self
@@ -84,7 +105,7 @@ impl Reader {
 
     /// Never fails: see [`Doc::recognized`], [`Doc::error`] and [`Doc::diagnostics`].
     pub fn parse(&self, data: &[u8]) -> Doc {
-        let mut doc = parse_core(data, Arc::clone(&self.files), &self.extensions);
+        let mut doc = parse_core(data, Arc::clone(&self.files), &self.extensions, &self.wanted);
         if !doc.ok() {
             return doc;
         }

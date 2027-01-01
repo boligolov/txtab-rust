@@ -390,3 +390,195 @@ fn schemas() {
         assert!(sql.contains(x), "{x}\n{sql}");
     }
 }
+
+#[test]
+fn describe_several() {
+    let d = Dir::new();
+    std::fs::create_dir(d.at("in")).unwrap();
+    for (name, text) in [("in/a.csv", "x,y\n1,b\n"), ("in/b.tsv", "x\ty\n1\tb\n"), ("in/c.csv", "x,x\n1,2\n"), ("in/d.txt", "no")] {
+        d.write(name, text);
+    }
+    // a pattern, which the program reads itself, and a bad file among the good ones
+    d.fails(&["describe", "in/*.csv"], "two columns have the same header");
+    assert!(d.at("in/a.txtab").exists() && !d.at("in/c.txtab").exists());
+    d.fails(&["describe", "in/z*.csv"], "no such files");
+    std::fs::remove_file(d.at("in/c.csv")).unwrap();
+    d.ok(&["describe", "in", "-o", "in/all.txtab"]);
+    let all = d.read("in/all.txtab");
+    assert!(all.contains("name=a reference=a.csv") && all.contains("name=b reference=b.tsv") && all.matches("texttables=1").count() == 1, "{all}");
+    d.ok(&["verify", "in/all.txtab"]);
+    d.fails(&["describe", "in/a.csv", "-o", "in/a.txtab.zip"], "txtab pack");
+    assert!(!d.at("in/a.txtab.zip").exists());
+}
+
+#[test]
+fn pack_and_extract() {
+    let d = Dir::new();
+    let clients = "id,Name,note\n1,Анна,\"a\nb\"\n2,\"B, \"\"C\"\"\",\n3,,x\n";
+    d.write("clients.csv", clients);
+    d.write("orders.csv", "id,client,when\n1,2,2026-01-02\n2,,\n");
+    // a description that was made better by hand is used
+    d.write("orders.txtab", "# texttables=1\n# meta-source crm\n# table name=sales reference=orders.csv delim=comma primary-key=id\n# column name=id type=long\n# column name=client type=int references=clients.id\n# column name=when type=date description=Day\n");
+    for file in ["all.txtab", "all.txtab.zip"] {
+        let out = d.ok(&["pack", "*.csv", "-o", file]).0;
+        assert!(out.contains("2 tables, 5 records") && out.contains(&format!("{file}.sha256")), "{out}");
+        d.ok(&["verify", file]);
+        let doc = txtab::load(d.at(file)).unwrap();
+        assert_eq!(doc.table("clients").unwrap().records[0], text(&["1", "Анна", "a\nb"]));
+        let sales = doc.table("sales").unwrap();
+        assert_eq!((sales.column("when").unwrap().attrs.get("description"), &sales.meta["source"][..]), (Some("Day"), "crm"));
+        assert!(sales.reference.is_none() && sales.primary_key == ["id"] && sales.foreign_keys.len() == 1);
+        d.ok(&["extract", file, "-o", "out", "--force"]);
+        assert_eq!(d.read("out/clients.csv"), clients);
+        assert_eq!(d.read("out/sales.csv"), "id,client,when\n1,2,2026-01-02\n2,,\n");
+    }
+    d.fails(&["pack", "clients.csv", "-o", "all.txtab"], "--force");
+    d.fails(&["extract", "all.txtab", "-o", "out"], "--force");
+    d.ok(&["extract", "all.txtab", "-t", "sales", "--delim", "tab"]);
+    assert_eq!(d.read("all/sales.tsv"), "id\tclient\twhen\n1\t2\t2026-01-02\n2\t\t\n");
+    assert!(!d.at("all/clients.tsv").exists());
+    d.fails(&["extract", "all.txtab", "-t", "absent"], "no table absent");
+    // files of both kinds into one
+    d.write("more.csv", "a\n1\n");
+    d.ok(&["pack", "all.txtab.zip", "more.csv", "-o", "two.txtab"]);
+    assert_eq!(txtab::load(d.at("two.txtab")).unwrap().tables.len(), 3);
+    d.fails(&["pack", "orders.csv", "-o", "alone.txtab"], "references-unresolved");
+    d.fails(&["pack", "all.txtab", "orders.csv", "-o", "three.txtab"], "a table sales in another file too");
+}
+
+#[test]
+fn pack_leaves_nothing_after_a_failure() {
+    let d = orders();
+    d.write("shop.txtab", MAIN.replace("rows=1", "rows=2"));
+    d.write("a.csv", "a\n1\n");
+    d.fails(&["pack", "a.csv", "shop.txtab", "-o", "all.txtab"], "rows-mismatch");
+    d.fails(&["pack", "a.csv", "absent.csv", "-o", "all.txtab"], "absent.csv");
+    d.fails(&["pack", "a.csv", "-o", "all.csv"], ".txtab");
+    assert_eq!(d.names(), ["a.csv", "orders.csv", "shop.txtab"]);
+}
+
+#[test]
+fn nulls_and_empty_texts_in_csv() {
+    let d = Dir::new();
+    d.write("a.txtab", "# texttables=1\n# column name=a type=string null=-\n# column name=b type=string\na;b\n-;\n\"\";x\n");
+    d.ok(&["extract", "a.txtab"]);
+    assert_eq!(d.read("a/table_0.csv"), "a,b\n,\n\"\",x\n");
+    d.write("a.txtab.sha256", format!("{}  a.txtab\n", "0".repeat(64)));
+    d.fails(&["extract", "a.txtab", "--force"], "the checksum differs");
+}
+
+#[test]
+fn ddl_and_doc_do_not_read_the_data() {
+    let d = Dir::new();
+    // the last record is broken; the header row is longer than what is read at first
+    let long = "x".repeat(70_000);
+    d.write("a.csv", format!("id,{long}\n1,2\nbroken\n"));
+    d.write("a.txtab", "# texttables=1\n# table name=t reference=a.csv delim=comma rows=2\n# column name=id type=long\n");
+    let (sql, notes) = d.ok(&["ddl", "sqlite", "a.txtab"]);
+    assert!(sql.contains(&long) && notes.contains("not described"));
+    assert!(d.ok(&["doc", "a.txtab"]).0.contains("2 records, in `a.csv`"));
+    d.fails(&["ddl", "sqlite", "a.txtab", "--data"], "record-arity-mismatch");
+    // here the numbers of new records follow from the data
+    d.write("b.txtab", "# texttables=1\n# table name=t primary-key=id\n# column name=id type=long identity=1\nid\n41\n");
+    assert!(d.ok(&["ddl", "duckdb", "b.txtab"]).0.contains("42"));
+    d.write("c.txtab", "# texttables=1\n# column name=a type=int\na\n1\n# note attached\n2\n");
+    let page = d.ok(&["doc", "c.txtab"]).0;
+    assert!(page.contains("2 records.") && page.contains("record 1: attached"), "{page}");
+}
+
+#[test]
+fn many_notes_are_one_line() {
+    let d = Dir::new();
+    d.write("a.csv", "a,b,c,d,e\n,,,,\n");
+    d.ok(&["describe", "a.csv"]);
+    let notes = d.ok(&["ddl", "postgres", "a.txtab"]).1;
+    assert_eq!(notes, "note: no type: taken for a text: a.a, a.b, a.c and 2 more\n");
+}
+
+const TWO: &str = "# texttables=1
+# table name=t primary-key=id
+# column name=id type=int
+# column name=sum title=\"The sum\" type=decimal(5,2) min=0
+# column name=note type=string null=- escape=backslash
+# agg-sum ;3.50;
+# note col=note row=1 about the second
+id;The sum;note;other one
+1;1.50;a\\nb;x
+2;2.00;-;\"#;\"
+3;;;
+# table name=u
+# column name=id type=int
+id
+7
+";
+
+#[test]
+fn some_columns() {
+    let d = Dir::new();
+    d.write("a.txtab", TWO);
+    d.ok(&["pack", "a.txtab", "--columns", "-o", "c.txtab.zip"]);
+    d.ok(&["verify", "c.txtab.zip"]);
+    d.fails(&["pack", "a.txtab", "--columns", "-o", "c.txtab"], "only in a .txtab.zip");
+    let doc = txtab::load(d.at("c.txtab.zip")).unwrap();
+    assert_eq!(doc.references(), ["t/00-id.col", "t/01-sum.col", "t/02-note.col", "t/03-other_one.col", "u/00-id.col"]);
+    assert_eq!(doc.tables[0].aggregates["sum"], ["", "3.50", ""]);
+    for file in ["a.txtab", "c.txtab.zip"] {
+        // everything is the same as from the rows
+        d.ok(&["extract", file, "-o", "out", "--force"]);
+        assert_eq!(d.read("out/t.csv"), "id,The sum,note,other one\n1,1.50,\"a\nb\",x\n2,2.00,,#;\n3,,\"\",\n", "{file}");
+        // in the order they are asked for
+        let (_, err) = d.ok(&["extract", file, "-t", "t", "-c", "note,id", "-c", "t.id", "-o", "some", "--force"]);
+        assert_eq!(d.read("some/t.csv"), "note,id\n\"a\nb\",1\n,2\n\"\",3\n", "{file}");
+        assert_eq!(err.contains("c.txtab.zip.sha256 was not checked"), file != "a.txtab", "{err}");
+        assert!(!d.at("some/u.csv").exists());
+        d.ok(&["extract", file, "-c", "u.id,t.sum", "-o", "two", "--force"]);
+        assert_eq!((&d.read("two/u.csv")[..], &d.read("two/t.csv")[..]), ("id\n7\n", "The sum\n1.50\n2.00\n\"\"\n"));
+        d.fails(&["extract", file, "-c", "id", "-o", "no"], "name its table too, as in t.id");
+        d.fails(&["extract", file, "-t", "t", "-c", "nothing", "-o", "no"], "no column nothing in t");
+        d.fails(&["extract", file, "-c", "v.id", "-o", "no"], "no table v");
+        assert!(!d.at("no").exists());
+    }
+    // by column and back into rows
+    d.ok(&["pack", "c.txtab.zip", "-o", "b.txtab"]);
+    d.ok(&["verify", "b.txtab"]);
+    d.ok(&["extract", "b.txtab", "-o", "back"]);
+    assert_eq!(d.read("back/t.csv"), d.read("out/t.csv"));
+}
+
+#[test]
+fn other_columns_are_not_read() {
+    let d = Dir::new();
+    std::fs::create_dir(d.at("t")).unwrap();
+    d.write("t/00-a.col", "1\n2\n");
+    d.write("t/01-b.col", b"\xff\n");
+    d.write(
+        "a.txtab",
+        "# texttables=1\n# table name=t reference=t/ storage=columns delim=comma rows=2 primary-key=a,b\n# column name=a type=int\n# column name=b type=int\n",
+    );
+    d.fails(&["extract", "a.txtab"], "encoding-invalid-bytes");
+    d.ok(&["extract", "a.txtab", "-c", "a"]);
+    assert_eq!(d.read("a/t.csv"), "a\n1\n2\n");
+    assert!(d.ok(&["ddl", "sqlite", "a.txtab"]).0.contains("\"b\""));
+}
+
+#[test]
+fn what_is_wrong_in_a_column() {
+    let d = Dir::new();
+    d.write("a.txtab", "# texttables=1\n# column name=a type=int\n# column name=b type=int\na;b\nx;1\n");
+    d.fails(&["extract", "a.txtab", "-c", "a"], "type-mismatch");
+    d.ok(&["extract", "a.txtab", "-c", "b", "--force"]);
+    assert_eq!(d.read("a/table_0.csv"), "b\n1\n");
+}
+
+#[test]
+fn columns_by_their_number() {
+    let text = b"# texttables=1\n# table name=t header=0\n# column index=2 name=c type=int\na;b;3\n";
+    let doc = txtab::Reader::new().only([(0, Some(vec![2, 0]))]).parse(text);
+    assert!(doc.verified(), "{:?}", doc.diagnostics);
+    assert_eq!(doc.tables[0].records, [text_of(&["3", "a"])]);
+    assert_eq!(doc.tables[0].position_of("c"), Some(0));
+}
+
+fn text_of(values: &[&str]) -> Vec<Option<String>> {
+    values.iter().map(|v| Some((*v).to_owned())).collect()
+}

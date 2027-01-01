@@ -124,6 +124,11 @@ fn inside(name: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
+/// The checksum files next to `path`.
+pub fn files(path: &Path) -> Vec<String> {
+    Algorithm::ALL.into_iter().map(|a| a.file_of(path)).filter(|f| f.is_file()).map(|f| base(&f)).collect()
+}
+
 /// Checks every checksum file next to `path`. Returns the checksum files found, and what is wrong.
 pub fn check(path: &Path, doc: &Doc) -> (Vec<String>, Vec<String>) {
     let (mut found, mut problems) = (Vec::new(), Vec::new());

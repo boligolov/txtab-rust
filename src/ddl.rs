@@ -994,7 +994,8 @@ fn table(t: &Table, name: &str, rules: &Rules, dialect: &str, schemas: bool) -> 
             notes.push(format!("{name}: no type: taken for a text"));
             string
         });
-        let last = t.records.iter().filter_map(|r| r[c.position?].as_deref()?.parse::<i128>().ok()).max();
+        let numbers = || t.records.iter().filter_map(|r| r[c.position?].as_deref()?.parse::<i128>().ok());
+        let last = if a.flag("identity") { numbers().max() } else { None };
         columns.push(Col {
             position: c.position.or(c.index).unwrap_or(usize::MAX),
             typ,

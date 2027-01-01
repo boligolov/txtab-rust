@@ -11,6 +11,7 @@
 mod archive;
 mod attrs;
 mod check;
+mod copy;
 pub mod ddl;
 mod describe;
 mod document;
@@ -27,7 +28,8 @@ mod vocab;
 mod write;
 
 pub use attrs::Attrs;
-pub use describe::{describe, identifier};
+pub use copy::CopiedLines;
+pub use describe::{describe, describe_table, identifier};
 pub use document::markdown;
 pub use edit::{Changes, EditError, EditTable, Editor, Row};
 pub use error::{Diagnostic, Severity};
@@ -36,4 +38,4 @@ pub use indexmap::IndexMap;
 pub use model::{Column, Doc, ForeignKey, Note, Parsed, Record, Sql, SqlSource, Table};
 pub use reader::{EXTENSIONS, Reader, load, parse, peek};
 pub use types::Type;
-pub use write::{NewTable, Rows, WriteError, write, write_file};
+pub use write::{NewTable, Rows, WriteError, Writer, write, write_file};

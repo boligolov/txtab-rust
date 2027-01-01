@@ -298,6 +298,25 @@ struct Open {
     /// First and last record of the open page, and its line.
     page: Option<(usize, usize, usize)>,
     after_page: bool,
+    /// Records so far, those that are not kept too.
+    count: usize,
+    /// False: only the description and the header row are read.
+    data: bool,
+    /// The columns to read, when not all.
+    pick: Option<Vec<usize>>,
+    /// The records come with the picked columns only.
+    picked: bool,
+    /// Fields in a record of the file.
+    fields: Option<usize>,
+}
+
+/// What a reader is asked for.
+#[derive(Clone)]
+pub(crate) enum Wanted {
+    All,
+    Nothing,
+    /// Positions of tables, and of their columns when not all.
+    Some(HashMap<usize, Option<Vec<usize>>>),
 }
 
 struct Reading<'a> {
@@ -311,10 +330,16 @@ struct Reading<'a> {
     names: HashSet<String>,
     /// Record above each note, while its address is not resolved.
     above: Vec<Option<usize>>,
+    /// Comments among the records: of the table above when a record follows, else of the next one.
+    comments: Vec<(usize, String)>,
+    wanted: &'a Wanted,
 }
 
+/// Bytes at the start of a file that should have its header row.
+const START: usize = 1 << 16;
+
 /// Reads the core, with the keys and lines of `extensions` not reported as unknown.
-pub(crate) fn parse_core(data: &[u8], files: Arc<dyn Files>, extensions: &[&'static str]) -> Doc {
+pub(crate) fn parse_core(data: &[u8], files: Arc<dyn Files>, extensions: &[&'static str], wanted: &Wanted) -> Doc {
     let mut r = Reading {
         doc: Doc { files, ..Doc::default() },
         extensions,
@@ -323,6 +348,8 @@ pub(crate) fn parse_core(data: &[u8], files: Arc<dyn Files>, extensions: &[&'sta
         blocks: Vec::new(),
         names: HashSet::new(),
         above: Vec::new(),
+        comments: Vec::new(),
+        wanted,
     };
     let data = data.strip_prefix(BOM).unwrap_or(data);
     let first = data.split(|b| *b == b'\n').next().unwrap_or_default();
@@ -395,10 +422,16 @@ impl Reading<'_> {
             }
             in_data = true;
             t.after_page = false;
+            t.table.lines.append(&mut self.comments);
+            if !t.data && t.bound {
+                t.count += 1;
+                continue;
+            }
             let fields = split_line(s, t.table.delim, t.table.quote, line)?;
             self.record(t, fields, line)?;
         }
-        if let Some(t) = cur {
+        if let Some(mut t) = cur {
+            t.table.lines.append(&mut self.comments);
             self.finish(t)?;
         }
         self.doc.meta = std::mem::take(&mut self.file.meta);
@@ -494,6 +527,14 @@ impl Reading<'_> {
     fn system_line(&mut self, s: &str, line: usize, cur: &mut Option<Open>, in_data: &mut bool) -> Result<()> {
         let (kw, payload) = if s.trim_matches(' ') == "#" { ("--", "") } else { keyword(s) };
         if kw == "--" || CORE.is_custom(kw) {
+            if s.trim_matches(' ') != "#" {
+                let lines = match cur {
+                    _ if *in_data => &mut self.comments,
+                    Some(t) => &mut t.table.lines,
+                    None => &mut self.doc.lines,
+                };
+                lines.push((line, s[2..].to_owned()));
+            }
             return Ok(());
         }
         if kw == "table" {
@@ -507,7 +548,9 @@ impl Reading<'_> {
             if let Some(t) = cur.take() {
                 self.finish(t)?;
             }
-            *cur = Some(self.new_table(payload, line)?);
+            let mut next = self.new_table(payload, line)?;
+            next.table.lines.append(&mut self.comments);
+            *cur = Some(next);
             *in_data = false;
             return Ok(());
         }
@@ -520,14 +563,14 @@ impl Reading<'_> {
             return self.page(t, payload, line);
         }
         if *in_data && kw == "note" {
-            let above = t.table.records.len().checked_sub(1);
+            let above = t.count.checked_sub(1);
             self.note(payload, line, Some(t.table.position), above);
             return Ok(());
         }
         let after_page = std::mem::take(&mut t.after_page);
         if *in_data && kw == "header" {
             let cells = split_line(payload, t.table.delim, t.table.quote, line)?;
-            let same = t.table.header_cells.as_ref().is_some_and(|h| cells.iter().eq(h.iter()));
+            let same = t.pick.is_some() || t.table.header_cells.as_ref().is_some_and(|h| cells.iter().eq(h.iter()));
             if !after_page || !t.table.header || !same {
                 self.warn("page-mismatch", line, "");
             }
@@ -540,12 +583,16 @@ impl Reading<'_> {
     }
 
     /// A line of the file block, or of the block of a table.
-    fn directive(&mut self, kw: &str, payload: &str, line: usize, t: Option<&mut Open>) -> Result<()> {
+    fn directive(&mut self, kw: &str, payload: &str, line: usize, mut t: Option<&mut Open>) -> Result<()> {
         if !regex(&CORE.file.keyword_pattern).is_match(kw) {
             return fail("keyword-malformed", line, kw);
         }
         let position = t.as_ref().map(|t| t.table.position);
         let header = t.as_ref().is_none_or(|t| t.table.header);
+        if !matches!(kw, "column" | "note" | "page" | "header") {
+            let lines = t.as_mut().map_or(&mut self.doc.lines, |t| &mut t.table.lines);
+            lines.push((line, format!("{kw} {payload}").trim_end().to_owned()));
+        }
         // the file block may turn out to be that of the only table
         let mut file = std::mem::take(&mut self.file);
         let done = self.block_line(kw, payload, line, position, header, t.map_or(&mut file, |t| &mut t.block));
@@ -705,7 +752,8 @@ impl Reading<'_> {
     fn implicit(&mut self, line: usize) -> Result<Open> {
         let block = Block { meta: self.file.meta.clone(), ..std::mem::take(&mut self.file) };
         self.file.meta = block.meta.clone();
-        self.prepare(Table { implicit: true, header: true, ..Table::default() }, block, line)
+        let lines = std::mem::take(&mut self.doc.lines);
+        self.prepare(Table { implicit: true, header: true, lines, ..Table::default() }, block, line)
     }
 
     fn prepare(&mut self, mut t: Table, block: Block, line: usize) -> Result<Open> {
@@ -726,7 +774,13 @@ impl Reading<'_> {
         }
         (t.delim, t.quote, t.read) = (d, q, true);
         t.markers = if t.keys.has("null") { t.keys.all("null") } else { self.first.all("null") }.to_vec();
-        Ok(Open { table: t, block, delim_written, bound: false, page: None, after_page: false })
+        let (data, pick) = match self.wanted {
+            Wanted::All => (true, None),
+            Wanted::Nothing => (false, None),
+            Wanted::Some(some) => some.get(&t.position).map_or((false, None), |pick| (true, pick.clone())),
+        };
+        t.partial = !data || pick.is_some();
+        Ok(Open { table: t, block, delim_written, bound: false, page: None, after_page: false, count: 0, data, pick, picked: false, fields: None })
     }
 
     /// Finds the described columns in the data, once the header row or the first record is known.
@@ -741,7 +795,11 @@ impl Reading<'_> {
         }
         for (n, c) in table.columns.iter_mut().enumerate() {
             if !table.header {
-                c.position = c.index.filter(|i| table.width.is_none_or(|w| *i < w));
+                c.position = match &t.pick {
+                    Some(pick) => c.index.and_then(|i| pick.iter().position(|p| *p == i)),
+                    None => c.index,
+                };
+                c.position = c.position.filter(|i| table.width.is_none_or(|w| *i < w));
                 taken.extend(c.position.map(|p| (p, n)));
                 continue;
             }
@@ -775,24 +833,26 @@ impl Reading<'_> {
     }
 
     fn record(&mut self, t: &mut Open, fields: Vec<Cow<'_, str>>, line: usize) -> Result<()> {
+        let width = *t.fields.get_or_insert(fields.len());
+        if fields.len() != width {
+            let place = t.table.reference.as_ref().map_or_else(String::new, |r| format!(", in {r}"));
+            return fail("record-arity-mismatch", line, format!("{} instead of {width}{place}", fields.len()));
+        }
+        let fields = match &t.pick {
+            Some(pick) if !t.picked => pick.iter().filter_map(|p| fields.get(*p).cloned()).collect(),
+            _ => fields,
+        };
         if t.table.header && t.table.header_cells.is_none() {
             t.table.width = Some(fields.len());
             t.table.header_cells = Some(fields.into_iter().map(Cow::into_owned).collect());
             self.bind(t);
             return Ok(());
         }
-        let width = match t.table.width {
-            Some(w) => w,
-            None => {
-                t.table.width = Some(fields.len());
-                self.bind(t);
-                fields.len()
-            }
-        };
-        if fields.len() != width {
-            let place = t.table.reference.as_ref().map_or_else(String::new, |r| format!(", in {r}"));
-            return fail("record-arity-mismatch", line, format!("{} instead of {width}{place}", fields.len()));
+        if t.table.width.is_none() {
+            t.table.width = Some(fields.len());
+            self.bind(t);
         }
+        t.count += 1;
         t.table.records.push(t.table.readers.iter().zip(&fields).map(|(r, f)| r.read(f)).collect());
         Ok(())
     }
@@ -804,7 +864,7 @@ impl Reading<'_> {
         t.after_page = true;
         let own = t.table.name.clone().unwrap_or_else(|| t.table.position.to_string());
         match a.get("rows").and_then(range) {
-            Some((first, last)) if first == t.table.records.len() && a.get("table").is_none_or(|n| n == own) => t.page = Some((first, last, line)),
+            Some((first, last)) if first == t.count && a.get("table").is_none_or(|n| n == own) => t.page = Some((first, last, line)),
             _ => self.warn("page-mismatch", line, ""),
         }
         Ok(())
@@ -812,7 +872,7 @@ impl Reading<'_> {
 
     fn close_page(&mut self, t: &mut Open) {
         if let Some((_, last, line)) = t.page.take()
-            && last.checked_add(1) != Some(t.table.records.len())
+            && last.checked_add(1) != Some(t.count)
         {
             self.warn("page-mismatch", line, "");
         }
@@ -821,14 +881,18 @@ impl Reading<'_> {
     fn read_reference(&mut self, t: &mut Open, reference: &str) -> Result<()> {
         let files = Arc::clone(&self.doc.files);
         if self.extensions.contains(&"archive")
-            && let Some(rows) = archive::columns(&*files, &mut t.table, &mut self.doc)?
+            && let Some(rows) = archive::columns(&*files, &mut t.table, &mut self.doc, t.data, t.pick.as_deref())?
         {
+            t.picked = true;
             for r in rows {
                 self.record(t, r.into_iter().map(Cow::Owned).collect(), 0)?;
             }
             return Ok(());
         }
         t.table.read = false;
+        if !t.data && self.header_of_file(t, &*files, reference)? {
+            return Ok(());
+        }
         let Some(raw) = crate::files::open(&*files, reference) else {
             self.warn("reference-not-found", t.table.line, reference);
             return Ok(());
@@ -841,6 +905,30 @@ impl Reading<'_> {
         csv_records(&body, t.table.delim, t.table.quote, |line, fields| self.record(t, fields, line))
     }
 
+    /// Reads the first record of a file, from its start when that is enough. False: it cannot be read.
+    fn header_of_file(&mut self, t: &mut Open, files: &dyn Files, reference: &str) -> Result<bool> {
+        for length in [START, usize::MAX] {
+            let raw = if length == START { files.start(&crate::files::resolve(reference), START) } else { crate::files::open(files, reference) };
+            let Some(mut raw) = raw.filter(|_| !reference.ends_with('/')) else { return Ok(false) };
+            if raw.len() == length {
+                let Some(end) = raw.iter().rposition(|b| *b == b'\n') else { continue };
+                raw.truncate(end + 1);
+            }
+            let Ok(Some(body)) = decode(&t.table, &raw) else { continue };
+            let mut first = None;
+            // the error ends the reading; one of the record itself may come from the cut
+            let _ = csv_records(&body, t.table.delim, t.table.quote, |line, fields| {
+                first = Some((line, fields));
+                fail("", line, "")
+            });
+            if let Some((line, fields)) = first {
+                self.record(t, fields, line)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn finish(&mut self, mut t: Open) -> Result<()> {
         if let Some(r) = t.table.reference.clone() {
             self.read_reference(&mut t, &r)?;
@@ -849,9 +937,16 @@ impl Reading<'_> {
         if !t.bound {
             self.bind(&mut t);
         }
-        let Open { mut table, mut block, .. } = t;
+        let Open { mut table, mut block, count, data, pick, .. } = t;
+        if !data {
+            if table.read {
+                table.rows = Some(count);
+            }
+            table.read = false;
+            table.records = Vec::new();
+        }
         if table.read {
-            for c in &table.columns {
+            for c in table.columns.iter().filter(|_| pick.is_none()) {
                 if let Some(cells) = &table.header_cells {
                     let title = c.attrs.get("title").filter(|_| !table.by_name);
                     let cell = title.or(c.name()).unwrap_or_default();
@@ -896,7 +991,10 @@ impl Reading<'_> {
                 n.table = Some(0);
             }
             let t = n.table.map(|i| &self.doc.tables[i]);
-            if t.is_some_and(|t| !t.read) {
+            if let Some(t) = t.filter(|t| !t.read || t.partial) {
+                if t.partial {
+                    n.row = row.and_then(|r| index(r, if t.read { t.records.len() } else { t.rows? }));
+                }
                 continue;
             }
             let good = t.is_some_and(|t| {

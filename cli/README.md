@@ -11,13 +11,34 @@ cargo install --path cli        # from the root of this repository
 | `txtab verify orders.txtab` | checks the file, its data and the checksum files next to it |
 | `txtab peek orders.txtab` | prints the description without the data |
 | `txtab doc orders.txtab -o orders.md` | the description as a page of Markdown |
-| `txtab describe orders.csv` | writes `orders.txtab`, which describes the CSV file without changing it |
+| `txtab describe orders.csv` | writes `orders.txtab`, which describes the CSV file without changing it; takes several files, `*.csv` and directories, with `-o all.txtab` into one description |
+| `txtab pack *.csv -o shop.txtab.zip` | writes CSV files and `.txtab` files, with their data, into one file |
+| `txtab extract shop.txtab.zip -o dir` | writes each table as a CSV file; `-t orders` only this one, `-c orders.id,orders.amount` only these columns |
 | `txtab sum orders.txtab` | writes `orders.txtab.sha256`; `sha256sum -c` reads it too; `-a md5`, `sha1`, `sha512` |
 | `txtab ddl postgres orders.txtab` | the SQL that makes the tables, with `--data` also what fills them, with `--schemas` each in its schema |
 | `txtab dump DATABASE -o shop.txtab` | the tables of a database, with their description and data |
 | `txtab restore shop.txtab DATABASE` | makes these tables in a database and fills them |
 
 `verify` ends with 0 when all is well, 1 when a check fails, 2 when a file cannot be read or is no Text Tables file. The other commands end with 1 when they fail.
+
+`ddl` and `doc` read the description, not the data, so a large file takes them little time. They do read it where they need it: for `ddl --data`, for columns with `identity`, and to count the records of a CSV file without `rows`.
+
+## CSV files
+
+```sh
+txtab describe exports                  # a description next to each CSV file; correct it by hand where the guess is wrong
+txtab pack exports -o shop.txtab.zip    # all of them, with their data, in one file
+txtab extract shop.txtab.zip            # and back, into the directory shop
+txtab extract shop.txtab.zip -t orders -c id,amount     # two columns of a table
+```
+
+- `pack` takes the description of `orders.csv` from `orders.txtab` next to it, if that describes this file only. Else it guesses one, as `describe` does; `--encoding` and `--delim` are for these files.
+- It also joins `.txtab` and `.txtab.zip` files. Notes, keys, comments and other lines come along. What cannot is listed on stderr: SQL in a script next to the file, and a `meta-` line that another file has with another value.
+- A file that does not pass `verify` is not packed, and after a failure nothing is left.
+- `extract` writes UTF-8 with commas, or what `--delim` says. A null is an empty field; an empty text in a column with nulls is `""`. A marker such as `NA` that was read as a null does not come back.
+- `-c` writes the columns in the order they are given. `id` is a column of the only table, or of the one that `-t` names; `orders.id` is one of any table. Checksum files are not checked then, because this reads all of the file; keys and aggregates that need other columns are not either.
+- `pack --columns` stores the tables of a `.txtab.zip` [by column](https://github.com/boligolov/txtab/blob/master/spec/extensions/archive.md#tables-stored-by-column). `extract -c` then unpacks only the columns it needs. Programs that take the data for a CSV file cannot read such a table.
+- `pack` keeps one of the files in memory at a time, `extract` the tables and columns it writes, and the text of the file.
 
 ## Databases
 
