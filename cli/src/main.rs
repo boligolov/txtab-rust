@@ -104,6 +104,9 @@ struct Dump {
     /// The description only
     #[arg(long)]
     no_data: bool,
+    /// Do not write the time of the export: when nothing changed in the database, the file is the same. For git
+    #[arg(long)]
+    no_time: bool,
     /// Replace the file if it is there
     #[arg(long)]
     force: bool,
@@ -162,6 +165,10 @@ struct Pack {
     /// Store the tables by column: extract -c then reads only the columns it needs. Only in a .txtab.zip
     #[arg(long)]
     columns: bool,
+    /// Delete the files that were packed, with their descriptions and checksum files. Only after the new file was
+    /// written and read again, and only when nothing was left out of it
+    #[arg(long)]
+    delete_sources: bool,
     /// Of the CSV files without a description; utf-8 when not given
     #[arg(long)]
     encoding: Option<String>,
@@ -423,7 +430,7 @@ fn make_dump(a: &Dump) -> Result<u8> {
     // the address may have a password: messages have only its beginning
     let kind = a.database.split(':').next().unwrap_or_default();
     let source = dump::Source::new(connect::connect(&a.database, false).map_err(|e| Fail(format!("{kind}: {e}")))?);
-    let counts = dump::dump(&source, &a.table, &a.schema, !a.no_data).and_then(|mut d| {
+    let counts = dump::dump(&source, &a.table, &a.schema, !a.no_data, !a.no_time).and_then(|mut d| {
         let lines: Vec<&str> = d.lines.iter().map(String::as_str).collect();
         Ok(txtab::write_file(path, &mut d.tables, &lines)?)
     });
@@ -532,13 +539,18 @@ fn make_pack(a: &Pack) -> Result<u8> {
     }
     let done = convert::pack(&a.files, path, a.encoding.as_deref(), a.delim.as_deref(), a.columns)?;
     say(&format!("{}: {} tables, {} records", path.display(), done.tables, done.records))?;
-    for s in done.left_out {
+    for s in &done.left_out {
         eprintln!("not in the file: {s}");
     }
     for s in &done.unresolved {
         eprintln!("{}: {s}", path.display());
     }
     write_sums(path, &a.algorithm, a.no_sum, a.force)?;
+    if a.delete_sources {
+        for f in convert::delete_sources(&done, path)? {
+            say(&format!("deleted {}", f.display()))?;
+        }
+    }
     Ok(u8::from(!done.unresolved.is_empty()))
 }
 

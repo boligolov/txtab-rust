@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use regex::Regex;
 use txtab::{Directory, Doc, IndexMap, Reader, Table, Writer};
@@ -124,11 +125,88 @@ pub struct Packed {
     pub left_out: Vec<String>,
     /// Keys that lead to a table in none of the files.
     pub unresolved: Vec<String>,
+    sources: Vec<Source>,
+}
+
+/// A file that was packed, as it was before it was read.
+struct Source {
+    path: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Source {
+    fn new(path: PathBuf) -> Result<Self> {
+        let m = std::fs::metadata(&path).map_err(|e| at(&path, e))?;
+        Ok(Self { size: m.len(), modified: m.modified().ok(), path })
+    }
+
+    fn changed(&self) -> bool {
+        Self::new(self.path.clone()).map_or(true, |now| (now.size, now.modified) != (self.size, self.modified))
+    }
+}
+
+/// The files that the tables come from: the CSV files, their descriptions, and the checksum files of those.
+fn sources(inputs: &[Input]) -> Result<Vec<Source>> {
+    let mut out = IndexMap::new();
+    for i in inputs {
+        let (path, doc) = match i {
+            Input::Csv(path) => (path, None),
+            Input::Tables(path, doc) => (path, Some(doc)),
+        };
+        out.insert(path.clone(), ());
+        let Some(doc) = doc else { continue };
+        out.extend(sums::files(path).into_iter().map(|f| (path.with_file_name(f), ())));
+        // what an archive refers to is inside it
+        if !has_extension(path, &["zip"]) {
+            // also a script, but it is left out of the new file, and then nothing is deleted
+            out.extend(doc.references().into_iter().map(|r| (path.with_file_name(r), ())));
+        }
+    }
+    out.into_keys().map(Source::new).collect()
+}
+
+/// Deletes the files that were packed, if the new file has everything that was in them. Returns their paths.
+pub fn delete_sources(done: &Packed, output: &Path) -> Result<Vec<PathBuf>> {
+    let keep = |why: String| fail(format!("the sources were not deleted: {why}"));
+    if !done.left_out.is_empty() {
+        return keep("not all of them is in the new file".to_owned());
+    }
+    if !done.unresolved.is_empty() {
+        return keep("a key leads to a table that is in none of them".to_owned());
+    }
+    // from the disk, with the checksums
+    let doc = match checked(output) {
+        Ok(doc) => doc,
+        Err(e) => return keep(e.0),
+    };
+    let records: usize = doc.tables.iter().map(|t| t.records.len()).sum();
+    if (doc.tables.len(), records) != (done.tables, done.records) {
+        return keep(format!("{} has {} tables and {records} records", output.display(), doc.tables.len()));
+    }
+    drop(doc);
+    // the new file may have the name of one of them
+    let same = |p: &Path| std::fs::canonicalize(p).ok();
+    let mut new = vec![same(output)];
+    new.extend(sums::files(output).into_iter().map(|f| same(&output.with_file_name(f))));
+    let old: Vec<&Source> = done.sources.iter().filter(|s| !new.contains(&same(&s.path))).collect();
+    if let Some(s) = old.iter().find(|s| s.changed()) {
+        return keep(format!("{} has changed since it was read", s.path.display()));
+    }
+    let mut deleted = Vec::new();
+    for s in old {
+        if let Err(e) = std::fs::remove_file(&s.path) {
+            return fail(format!("{}: not deleted: {e}; {} files before it were", s.path.display(), deleted.len()));
+        }
+        deleted.push(s.path.clone());
+    }
+    Ok(deleted)
 }
 
 /// Writes all tables of the files into one.
 pub fn pack(files: &[PathBuf], output: &Path, encoding: Option<&str>, delim: Option<&str>, by_column: bool) -> Result<Packed> {
     let inputs = inputs(files)?;
+    let sources = sources(&inputs)?;
     let mut left_out = Vec::new();
     let (mut names, mut head, mut keys) = (HashSet::new(), Vec::<String>::new(), HashSet::new());
     for i in &inputs {
@@ -191,7 +269,7 @@ pub fn pack(files: &[PathBuf], output: &Path, encoding: Option<&str>, delim: Opt
         let doc = Reader::new().without_data().load(output).map_err(|e| at(output, e))?;
         unresolved.extend(doc.diagnostics.iter().filter(|d| d.code == ELSEWHERE).map(ToString::to_string));
     }
-    Ok(Packed { tables, records, left_out, unresolved })
+    Ok(Packed { tables, records, left_out, unresolved, sources })
 }
 
 /// Does what a file says of itself go to its only table? Else it would be said of the tables of the other files.
@@ -333,4 +411,24 @@ pub fn describe(files: &[PathBuf], encoding: Option<&str>, delim: Option<&str>) 
         out += &txtab::describe_table(&data, &base(path), encoding, delim, &mut used).map_err(|e| at(path, e))?;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_source_that_has_changed_stays() {
+        let dir = std::env::temp_dir().join(format!("txtab-convert-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let (a, b, new) = (dir.join("a.csv"), dir.join("b.csv"), dir.join("all.txtab"));
+        std::fs::write(&a, "id\n1\n").unwrap();
+        std::fs::write(&b, "id\n1\n").unwrap();
+        let done = pack(&[a.clone(), b.clone()], &new, None, None, false).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(&b, "id\n1\n2\n").unwrap();
+        let why = delete_sources(&done, &new).err().map(|e| e.to_string()).unwrap_or_default();
+        let there = a.exists() && b.exists();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(why.contains("b.csv has changed") && there, "{why}");
+    }
 }

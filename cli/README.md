@@ -115,6 +115,7 @@ txtab extract shop.txtab.zip -t orders -c id,amount  # two columns of one table
 - **Your descriptions are used.** `pack` takes the description of `orders.csv` from `orders.txtab` next to it, if that describes this file only. Otherwise it guesses one. `--encoding` and `--delim` are for the files it guesses about.
 - **Files can be joined.** `pack` also takes `.txtab` and `.txtab.zip` files. Notes, keys and comments come along. What can't come along is listed: SQL in a script next to the file, and a `meta-` line that another file has with another value.
 - **Bad data is not packed.** When a file doesn't pass `verify`, `pack` stops and leaves nothing behind.
+- **The packed files stay where they are.** With `--delete-sources`, `pack` deletes them when it is done: the CSV files, their descriptions, and the checksum files of those. First it reads the new file again from the disk and checks it. If anything was left out of it, or a file has changed in the meantime, nothing is deleted. The CSV files you get back with `extract` have the same values, but not always the same bytes: the encoding, the quotes and marks such as `NA` may differ.
 - **Empty values** become empty fields in the extracted CSV, and an empty text in a column with nulls becomes `""`. A mark such as `NA` that was read as a null doesn't come back.
 - **Choosing columns:** `-c` keeps the order you give. `id` is a column of the only table or of the one that `-t` names, and `orders.id` is a column of any table. Checksum files, and keys and totals that need other columns, are not checked then.
 - **Large tables:** `pack --columns` stores a `.txtab.zip` [by column](https://github.com/boligolov/txtab/blob/master/spec/extensions/archive.md#tables-stored-by-column), and `extract -c` then unpacks only what it needs. Programs that expect a CSV inside the archive can't read such a table.
@@ -122,6 +123,7 @@ txtab extract shop.txtab.zip -t orders -c id,amount  # two columns of one table
 
 ### Databases
 
+- **For git:** `dump --no-data --no-time` writes the schema without the rows and the time of the export, so the file changes only when the schema does.
 - **Passwords** are best left out of the address. `txtab` takes them from `PGPASSWORD`, `~/.pgpass` (`%APPDATA%\postgresql\pgpass.conf` on Windows) and `MYSQL_PWD`.
 - **Encryption:** the connection is encrypted when the server can do it, but the server's identity is not checked, as in `psql` and `mysql`. Over a network you don't trust, add `?sslmode=verify-full`.
 - **SQL inside a file** runs only with `--run-sql`. Read it first: it can do anything you can.

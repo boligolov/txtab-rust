@@ -247,6 +247,19 @@ fn dump_again_is_the_same() {
 }
 
 #[test]
+fn dump_without_the_time() {
+    let d = shop();
+    d.ok(&["dump", "sqlite:shop.db", "-o", "a.txtab"]);
+    assert!(d.read("a.txtab").contains("# meta-exported "));
+    d.ok(&["dump", "sqlite:shop.db", "-o", "a.txtab", "--no-time", "--force"]);
+    let first = d.read("a.txtab");
+    assert!(first.contains("# meta-source sqlite") && !first.contains("meta-exported"), "{first}");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    d.ok(&["dump", "sqlite:shop.db", "-o", "a.txtab", "--no-time", "--force"]);
+    assert_eq!(d.read("a.txtab"), first);
+}
+
+#[test]
 fn choices() {
     let d = shop();
     d.ok(&["dump", "sqlite:shop.db", "-o", "x.txtab", "-t", "orders", "--no-data", "-a", "md5"]);
@@ -444,6 +457,72 @@ fn pack_and_extract() {
     assert_eq!(txtab::load(d.at("two.txtab")).unwrap().tables.len(), 3);
     d.fails(&["pack", "orders.csv", "-o", "alone.txtab"], "references-unresolved");
     d.fails(&["pack", "all.txtab", "orders.csv", "-o", "three.txtab"], "a table sales in another file too");
+}
+
+/// A CSV file without a description and one with it, which has a checksum file.
+fn to_pack() -> Dir {
+    let d = Dir::new();
+    d.write("a.csv", "id,name\n1,Ann\n");
+    d.write("b.csv", "id,a\n1,1\n");
+    d.write("b.txtab", "# texttables=1\n# table name=b reference=b.csv delim=comma primary-key=id\n# column name=id type=int\n");
+    d.ok(&["sum", "b.txtab"]);
+    d.write("other.txt", "x");
+    d
+}
+
+#[test]
+fn pack_deletes_the_sources_when_asked() {
+    let d = to_pack();
+    let out = d.ok(&["pack", "*.csv", "-o", "all.txtab.zip", "--no-sum"]).0;
+    assert!(!out.contains("deleted"), "{out}");
+    assert_eq!(d.names(), ["a.csv", "all.txtab.zip", "b.csv", "b.txtab", "b.txtab.sha256", "other.txt"]);
+    let out = d.ok(&["pack", "*.csv", "-o", "all.txtab.zip", "--force", "--delete-sources"]).0;
+    assert_eq!(out.matches("deleted ").count(), 4, "{out}");
+    assert_eq!(d.names(), ["all.txtab.zip", "all.txtab.zip.sha256", "other.txt"]);
+    d.ok(&["extract", "all.txtab.zip", "-o", "out"]);
+    assert_eq!((d.read("out/a.csv"), d.read("out/b.csv")), ("id,name\n1,Ann\n".to_owned(), "id,a\n1,1\n".to_owned()));
+    // an archive is a source too, and what it refers to is inside it
+    d.ok(&["pack", "all.txtab.zip", "-o", "one.txtab", "--delete-sources"]);
+    assert_eq!(d.names(), ["one.txtab", "one.txtab.sha256", "other.txt", "out"]);
+}
+
+#[test]
+fn pack_does_not_delete_the_new_file() {
+    let d = to_pack();
+    d.ok(&["pack", "b.txtab", "-o", "b.txtab", "--force", "--delete-sources"]);
+    assert_eq!(d.names(), ["a.csv", "b.txtab", "b.txtab.sha256", "other.txt"]);
+    d.ok(&["verify", "b.txtab"]);
+    let path = d.at("b.txtab");
+    d.ok(&["pack", path.to_str().unwrap(), "-o", "./b.txtab", "--force", "--delete-sources"]);
+    assert_eq!(txtab::load(path).unwrap().tables[0].records.len(), 1);
+}
+
+#[test]
+fn pack_keeps_the_sources_when_something_is_wrong() {
+    let keeps = |d: &Dir, args: &[&str], why: &str| {
+        let before = d.names();
+        d.fails(&[&["pack"], args, &["--delete-sources", "--no-sum"]].concat(), why);
+        let now = d.names();
+        assert!(before.iter().all(|n| now.contains(n)), "{before:?} {now:?}");
+    };
+    let d = to_pack();
+    // what is not in the new file would be lost
+    d.write("s.sql", "create view v as select 1");
+    d.write("s.txtab", "# texttables=1\n# table name=s\n# sql-post-data sqlite reference=s.sql\nid\n1\n");
+    let args = ["s.txtab", "-o", "s_all.txtab"];
+    assert!(d.ok(&["pack", "s.txtab", "-o", "script.txtab"]).1.contains("not in the file"));
+    keeps(&d, &args, "the sources were not deleted: not all of them is in the new file");
+    // a key to a table of a file that was not packed
+    d.write("k.csv", "id,b\n1,1\n");
+    d.write("k.txtab", "# texttables=1\n# table name=k reference=k.csv delim=comma\n# column name=b references=b.id\n");
+    keeps(&d, &["k.csv", "-o", "k_all.txtab"], "the sources were not deleted: a key leads");
+    // the pack itself fails
+    keeps(&d, &["a.csv", "absent.csv", "-o", "x.txtab"], "absent.csv");
+    keeps(&d, &["a.csv", "-o", "s.txtab"], "--force");
+    // a checksum file of another program for the file that was there before
+    d.write("old.txtab", "# texttables=1\na\n1\n");
+    d.ok(&["sum", "old.txtab"]);
+    keeps(&d, &["a.csv", "-o", "old.txtab", "--force"], "the checksum differs");
 }
 
 #[test]

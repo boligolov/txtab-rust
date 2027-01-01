@@ -191,8 +191,8 @@ trait Catalogue {
     fn table(&self, s: &Source, names: &Names, table: &str) -> Result<Found>;
 }
 
-/// Reads the catalogue; the data is read when the tables are written.
-pub fn dump<'s>(source: &'s Source, only: &[String], schemas: &[String], data: bool) -> Result<Dump<'s>> {
+/// Reads the catalogue; the data is read when the tables are written. `time`: say when it was.
+pub fn dump<'s>(source: &'s Source, only: &[String], schemas: &[String], data: bool, time: bool) -> Result<Dump<'s>> {
     let (dialect, title) = {
         let db = source.db.borrow();
         (db.dialect, db.title.clone())
@@ -200,7 +200,9 @@ pub fn dump<'s>(source: &'s Source, only: &[String], schemas: &[String], data: b
     if !schemas.is_empty() && dialect != "postgres" {
         return fail("a schema is for PostgreSQL; elsewhere the address names the database");
     }
-    let mut lines = vec![format!("meta-source {dialect} {}", one_line(&title)), format!("meta-exported {}", now()), "meta-tool txtab".to_owned()];
+    let mut lines = vec![format!("meta-source {dialect} {}", one_line(&title))];
+    lines.extend(time.then(|| format!("meta-exported {}", now())));
+    lines.push("meta-tool txtab".to_owned());
     let catalogue: Box<dyn Catalogue> = match dialect {
         "postgres" => Box::new(postgres::read(source, schemas, &mut lines)?),
         "sqlite" => Box::new(sqlite::read(source, data)?),
