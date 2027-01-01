@@ -12,6 +12,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Write;
 use std::sync::LazyLock;
 
 use indexmap::IndexMap;
@@ -360,6 +361,115 @@ pub fn statements<E: From<DdlError>>(
     script: &Script,
     mut each: impl FnMut(&str) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
+    steps(doc, dialect, script, |step| match step {
+        Step::Sql(q) => each(q),
+        Step::Data(d) => d.inserts(&mut each),
+    })
+}
+
+/// What [`steps`] gives.
+pub enum Step<'a> {
+    /// A statement, or a script of the file.
+    Sql(&'a str),
+    /// The records of a table.
+    Data(Data<'a>),
+}
+
+/// The records of a table, on their way into a database.
+pub struct Data<'a> {
+    table: &'a Table,
+    columns: &'a [Col],
+    rules: &'a Rules,
+    db: &'a str,
+    /// The table and its columns in SQL.
+    target: String,
+}
+
+impl Data<'_> {
+    /// As INSERT statements of many records each.
+    pub fn inserts<E: From<DdlError>>(&self, mut each: impl FnMut(&str) -> std::result::Result<(), E>) -> std::result::Result<(), E> {
+        let t = self.table;
+        let head = format!("insert into {} values\n", self.target);
+        let groups = if self.rules.keys.foreign_key == "in_table, target first" { levels(t) } else { vec![t.records.iter().collect()] };
+        for group in groups {
+            let (mut sql, mut count) = (head.clone(), 0);
+            for r in group {
+                let mut row = String::from("(");
+                for (i, c) in self.columns.iter().enumerate() {
+                    row += if i > 0 { ", " } else { "" };
+                    match &r[c.position] {
+                        Some(v) => row += &self.rules.value(v, c, c.typ, self.db)?,
+                        None => row += "NULL",
+                    }
+                }
+                row.push(')');
+                if count == ROWS || count > 0 && sql.len() + row.len() > SIZE {
+                    each(&sql)?;
+                    (sql, count) = (head.clone(), 0);
+                }
+                sql += if count > 0 { ",\n" } else { "" };
+                sql += &row;
+                count += 1;
+            }
+            each(&sql)?;
+        }
+        Ok(())
+    }
+
+    /// The statement that takes what [`copy_into`](Self::copy_into) writes. Only PostgreSQL has one.
+    pub fn copy(&self) -> Option<String> {
+        (self.db == "postgres").then(|| format!("copy {} from stdin", self.target))
+    }
+
+    /// The records in the text format of COPY: much faster than INSERT. Unlike INSERT it does not turn a value into
+    /// another type, which matters for a column with a `sql-type` of its own.
+    pub fn copy_into(&self, out: &mut dyn Write) -> std::io::Result<()> {
+        let mut line = String::new();
+        for r in &self.table.records {
+            line.clear();
+            for (i, c) in self.columns.iter().enumerate() {
+                line += if i > 0 { "\t" } else { "" };
+                match &r[c.position] {
+                    Some(v) => copy_field(&self.rules.value(v, c, c.typ, self.db).map_err(std::io::Error::other)?, &mut line),
+                    None => line += "\\N",
+                }
+            }
+            line.push('\n');
+            out.write_all(line.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+/// A literal of PostgreSQL, a bare word or a text in quotes, as a field of COPY.
+fn copy_field(literal: &str, out: &mut String) {
+    let Some(text) = literal.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        *out += literal;
+        return;
+    };
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                chars.next(); // a quote is doubled
+                out.push('\'');
+            }
+            '\\' => *out += "\\\\",
+            '\n' => *out += "\\n",
+            '\r' => *out += "\\r",
+            '\t' => *out += "\\t",
+            c => out.push(c),
+        }
+    }
+}
+
+/// The same as [`statements`], with the data of a table in one piece, for a database with a faster way than INSERT.
+pub fn steps<E: From<DdlError>>(
+    doc: &Doc,
+    dialect: &str,
+    script: &Script,
+    mut step: impl FnMut(Step) -> std::result::Result<(), E>,
+) -> std::result::Result<(), E> {
     let db = base_of(dialect);
     let Some(rules) = RULES.get(db) else { return Err(DdlError(format!("no rules for {dialect}")).into()) };
     if let Some(t) = doc.tables.iter().find(|t| t.name.is_none()) {
@@ -368,10 +478,10 @@ pub fn statements<E: From<DdlError>>(
     }
     if matches!(db, "mysql" | "mariadb") {
         // moments are written in UTC without saying so; a 0 stays a 0 in a numbered column; 0000-00-00 comes back as it was
-        each("set time_zone = '+00:00'")?;
-        each("set sql_mode = 'STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'")?;
+        step(Step::Sql("set time_zone = '+00:00'"))?;
+        step(Step::Sql("set sql_mode = 'STRICT_ALL_TABLES,NO_AUTO_VALUE_ON_ZERO'"))?;
     }
-    script.before.iter().try_for_each(|q| each(q))?;
+    script.before.iter().try_for_each(|q| step(Step::Sql(q)))?;
     for n in &script.order {
         let Some(t) = doc.table(n) else { continue };
         if !t.read {
@@ -387,35 +497,12 @@ pub fn statements<E: From<DdlError>>(
         let own = |all: &'static [String]| {
             all.iter().filter(move |q| numbered && q.contains("identity_insert")).map(|q| fill(q, &[("table", &name)])).collect::<Vec<_>>()
         };
-        own(&rules.identity.before_data).iter().try_for_each(|q| each(q))?;
+        own(&rules.identity.before_data).iter().try_for_each(|q| step(Step::Sql(q)))?;
         let names = rules.quote_all(&columns.iter().map(|c| c.sql_name.clone()).collect::<Vec<_>>())?;
-        let head = format!("insert into {name} ({names}) values\n");
-        let groups = if rules.keys.foreign_key == "in_table, target first" { levels(t) } else { vec![t.records.iter().collect()] };
-        for group in groups {
-            let (mut sql, mut count) = (head.clone(), 0);
-            for r in group {
-                let mut row = String::from("(");
-                for (i, c) in columns.iter().enumerate() {
-                    row += if i > 0 { ", " } else { "" };
-                    match &r[c.position] {
-                        Some(v) => row += &rules.value(v, c, c.typ, db)?,
-                        None => row += "NULL",
-                    }
-                }
-                row.push(')');
-                if count == ROWS || count > 0 && sql.len() + row.len() > SIZE {
-                    each(&sql)?;
-                    (sql, count) = (head.clone(), 0);
-                }
-                sql += if count > 0 { ",\n" } else { "" };
-                sql += &row;
-                count += 1;
-            }
-            each(&sql)?;
-        }
-        own(&rules.identity.after_data).iter().try_for_each(|q| each(q))?;
+        step(Step::Data(Data { table: t, columns: &columns, rules, db, target: format!("{name} ({names})") }))?;
+        own(&rules.identity.after_data).iter().try_for_each(|q| step(Step::Sql(q)))?;
     }
-    script.after.iter().try_for_each(|q| each(q))
+    script.after.iter().try_for_each(|q| step(Step::Sql(q)))
 }
 
 /// The records in groups: those that refer to records of the same table come in a later group than these.
@@ -1190,5 +1277,30 @@ mod tests {
         for dialect in ["mysql-8.4", "postgres-", "Postgres"] {
             assert!(script(&doc, dialect).is_err() && sql_for(&doc, dialect, None).is_err(), "{dialect}");
         }
+    }
+
+    #[test]
+    fn fields_of_copy() {
+        let field = |v: &str| {
+            let mut out = String::new();
+            copy_field(v, &mut out);
+            out
+        };
+        assert_eq!(["1.50", "true", "''", "'it''s'", "''''", r"'\N'"].map(field), ["1.50", "true", "", "it's", "'", r"\\N"]);
+        assert_eq!(field("'a\tb\nc\r'"), r"a\tb\nc\r");
+        let text =
+            "# texttables=1\n# table name=t\n# column name=a type=int\n# column name=b type=string null=-\n# column name=c type=binary\na;b;c\n1;-;AP8=\n;;\n";
+        let doc = crate::parse(text.as_bytes());
+        let script = script(&doc, "postgres").unwrap();
+        let mut seen = Vec::new();
+        steps::<DdlError>(&doc, "postgres", &script, |s| {
+            if let Step::Data(d) = s {
+                d.copy_into(&mut seen).unwrap();
+                assert_eq!(d.copy().unwrap(), "copy \"t\" (\"a\", \"b\", \"c\") from stdin");
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(String::from_utf8(seen).unwrap(), "1\t\\N\t\\\\x00ff\n\\N\t\t\\\\x\n");
     }
 }

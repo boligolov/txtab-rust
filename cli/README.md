@@ -49,6 +49,7 @@ txtab extract shop.txtab.zip -t orders -c id,amount     # two columns of a table
 - `dump` only reads, in one transaction. What the format cannot say, such as views and triggers, is listed on stderr. A `CHECK` with bounds, lengths or a list of values becomes `min`, `max`, `len-min`, `len-max` or `enum`; any other is listed too.
 - A name that is no identifier, such as `First name`, gets one, and stays in `sql-name`: `restore` gives it back.
 - **Schemas** of PostgreSQL: `dump --schema sales --schema hr` writes the tables of both, each with its `schema`; `public` when not given, which is not written. `restore --schemas` puts each table in its schema and makes those that are not there. Without it all tables go where the connection points. In MySQL and MariaDB a schema is a database. Enumerations and domains go where the connection points, unless two have the same name.
+- PostgreSQL gets the data with `COPY`, the others with `INSERT`.
 - `restore` never drops or changes a table. It checks the file and its checksums first. After a failure the database is as it was, but for MySQL and MariaDB, which cannot take back a `CREATE TABLE`.
 - SQL that is written in the file runs only with `--run-sql`. Read it first: it can do anything you can.
 

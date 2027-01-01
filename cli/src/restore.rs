@@ -1,9 +1,11 @@
 //! A `.txtab` → the tables in a database, with their data. It makes new tables; it never drops or changes any.
 
-use txtab::ddl::{self, matches};
+use std::io::BufWriter;
+
+use txtab::ddl::{self, Step, matches};
 use txtab::{Doc, Sql, SqlSource};
 
-use crate::connect::Database;
+use crate::connect::{Connection, Database};
 use crate::error::{Fail, Result, fail, one_line};
 
 /// The `sql-` lines of the file that a restore would run.
@@ -43,12 +45,36 @@ pub fn restore(doc: &Doc, db: &mut Database, schemas: bool) -> Result<Restored> 
     }
 }
 
+/// Fills a table with COPY. False: there is no such way, or the database did not take it, and nothing has changed.
+fn copy(data: &ddl::Data, db: &mut Database) -> Result<bool> {
+    let (Connection::Postgres(c), Some(sql)) = (&mut db.connection, data.copy()) else { return Ok(false) };
+    c.batch_execute("savepoint txtab_copy")?;
+    let done = c.copy_in(&sql).map_err(Fail::from).and_then(|to| {
+        let mut out = BufWriter::with_capacity(1 << 16, to);
+        data.copy_into(&mut out)?;
+        out.into_inner().map_err(std::io::IntoInnerError::into_error)?.finish()?;
+        Ok(())
+    });
+    // INSERT turns more values into the type of a column, and its error names the statement
+    c.batch_execute(if done.is_ok() { "release savepoint txtab_copy" } else { "rollback to savepoint txtab_copy" })?;
+    Ok(done.is_ok())
+}
+
 fn fill(doc: &Doc, db: &mut Database, script: &ddl::Script, done: &mut bool) -> Result<Vec<(String, usize)>> {
     let dialect = db.dialect;
-    ddl::statements::<Fail>(doc, dialect, script, |q| {
+    let mut run = |db: &mut Database, q: &str| {
         db.execute(q).map_err(|e| Fail(format!("{e} in: {}", one_line(q).chars().take(120).collect::<String>())))?;
         *done = true;
-        Ok(())
+        Ok::<_, Fail>(())
+    };
+    ddl::steps::<Fail>(doc, dialect, script, |step| match step {
+        Step::Sql(q) => run(db, q),
+        Step::Data(data) => {
+            if copy(&data, db)? {
+                return Ok(());
+            }
+            data.inserts(|q| run(db, q))
+        }
     })?;
     let mut counts = Vec::new();
     for n in &script.order {
