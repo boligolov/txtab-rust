@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 description = "txtab, the command line for Text Tables (.txtab): check, describe, dump a database into a file and restore it"
 
 [[bin]]

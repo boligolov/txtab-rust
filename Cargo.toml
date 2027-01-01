@@ -7,6 +7,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/boligolov/txtab-rust"
+homepage = "https://txtab.dev"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -19,6 +20,7 @@ rust-version.workspace = true
 description = "Text Tables (.txtab), CSV that describes itself: read, check, write, edit, and make SQL tables from it"
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 keywords = ["csv", "txtab", "texttables", "metadata", "ddl"]
 categories = ["parser-implementations", "encoding", "database"]
 include = ["src/**", "README.md", "LICENSE"]
