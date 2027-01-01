@@ -1,0 +1,88 @@
+# The txtab command for Linux, Windows and macOS.
+# A tag such as v1.0.0-beta.1 makes a draft release with the archives; a person looks at it and publishes it.
+# Started by hand, or by a pull request that changes the build, it only builds: the archives are in the run.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths: [.github/workflows/release.yml, scripts/smoke.sh, Cargo.toml, Cargo.lock, cli/Cargo.toml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # musl: one static program for any distribution
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm }
+          - { target: x86_64-pc-windows-msvc, os: windows-latest }
+          - { target: aarch64-apple-darwin, os: macos-latest }
+          - { target: x86_64-apple-darwin, os: macos-latest }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag is the version of Cargo.toml
+        if: github.ref_type == 'tag'
+        run: grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+      - run: rustup update stable --no-self-update && rustup default stable && rustup target add "$TARGET"
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Windows without the Visual C++ runtime
+        if: runner.os == 'Windows'
+        run: echo "RUSTFLAGS=-C target-feature=+crt-static" >> "$GITHUB_ENV"
+      - run: cargo build --release --locked -p txtab-cli --target "$TARGET"
+      - name: It works
+        run: |
+          exe=target/$TARGET/release/txtab
+          if [ "$RUNNER_OS" = Windows ]; then exe=$exe.exe; fi
+          bash scripts/smoke.sh "$exe"
+          echo "EXE=$exe" >> "$GITHUB_ENV"
+      - name: Pack
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          name=txtab-$version-$TARGET
+          mkdir -p "dist/$name"
+          cp "$EXE" LICENSE "dist/$name/"
+          cp cli/README.md "dist/$name/README.md"
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then 7z a "$name.zip" "$name"; else tar -czf "$name.tar.gz" "$name"; fi
+          rm -r "$name"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: txtab-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: A draft, with checksums
+        run: |
+          cd dist
+          sha256sum txtab-* > SHA256SUMS
+          pre=
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "txtab ${GITHUB_REF_NAME#v}" $pre txtab-* SHA256SUMS

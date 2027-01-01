@@ -24,5 +24,9 @@ sha1 = "0.11.0"
 sha2 = "0.11.3"
 txtab = { path = "..", version = "1.0.0-dev" }
 
+# a static program for any Linux: OpenSSL is inside it
+[target.'cfg(target_env = "musl")'.dependencies]
+native-tls = { version = "0.2.18", features = ["vendored"] }
+
 [lints]
 workspace = true

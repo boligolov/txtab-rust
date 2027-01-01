@@ -39,3 +39,6 @@ workspace = true
 # regular expressions are slow without it
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.release]
+strip = true
