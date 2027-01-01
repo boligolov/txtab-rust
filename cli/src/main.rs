@@ -401,25 +401,52 @@ fn make_ddl(a: &Ddl) -> Result<u8> {
     }
     let make = if a.schemas { ddl::script_in_schemas } else { ddl::script };
     let script = make(&doc, &a.dialect).map_err(|e| at(&a.file, e))?;
+    // sqlcmd sends everything up to a GO as one batch: a large table in one is more than the server has memory for
+    let end = if a.dialect.split('-').next() == Some("mssql") { ";\nGO" } else { ";" };
     output(a.output.as_deref(), |out| {
         if a.data {
-            return ddl::statements::<Fail>(&doc, &a.dialect, &script, |q| Ok(writeln!(out, "{q};")?))
+            return ddl::statements::<Fail>(&doc, &a.dialect, &script, |q| Ok(writeln!(out, "{q}{end}")?))
                 .map_err(|e| if e.0.is_empty() { e } else { at(&a.file, e) });
         }
         let (before, after) = (a.section != Some(Section::PostData), a.section != Some(Section::PreData));
         for q in script.before.iter().filter(|_| before) {
-            writeln!(out, "{q};")?;
+            writeln!(out, "{q}{end}")?;
         }
         if before && after && !script.before.is_empty() && !script.after.is_empty() {
             writeln!(out, "-- the data goes here")?;
         }
         for q in script.after.iter().filter(|_| after) {
-            writeln!(out, "{q};")?;
+            writeln!(out, "{q}{end}")?;
         }
         Ok(())
     })?;
-    tell(&script.notes);
+    let mut notes = script.notes;
+    if a.dialect.split('-').next() == Some("oracle") {
+        notes.extend(no_empty_texts(&doc, a.data));
+    }
+    tell(&notes);
     Ok(0)
+}
+
+/// An empty text is a null in Oracle, so a column that allows no nulls takes none. With the data: the columns that have one.
+fn no_empty_texts(doc: &Doc, data: bool) -> Vec<String> {
+    let mut notes = Vec::new();
+    for t in &doc.tables {
+        for c in &t.columns {
+            let (Some(table), Some(name)) = (&t.name, c.name()) else { continue };
+            let text = c.typ().is_none_or(|t| !t.array && matches!(t.name(), "string" | "binary"));
+            if !text || !(c.attrs.flag("required") || t.primary_key.iter().any(|k| k == name)) {
+                continue;
+            }
+            let empty = || t.values(name).is_some_and(|mut all| all.any(|v| v == Some("")));
+            if !data {
+                notes.push(format!("{table}: {name}: no nulls allowed, and an empty text is one in Oracle: records with one will not load"));
+            } else if empty() {
+                notes.push(format!("{table}: {name}: no nulls allowed, but it has empty texts, which are nulls in Oracle: they will not load"));
+            }
+        }
+    }
+    notes
 }
 
 fn make_dump(a: &Dump) -> Result<u8> {

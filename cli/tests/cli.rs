@@ -315,6 +315,33 @@ fn ddl_with_data() {
 }
 
 #[test]
+fn ddl_for_sql_server_has_batches() {
+    let d = Dir::new();
+    d.write("a.txtab", "# texttables=1\n# table name=t\n# column name=a type=int\n# index columns=a\na\n1\n");
+    for args in [&["ddl", "mssql", "a.txtab", "--data"][..], &["ddl", "mssql-2022", "a.txtab"]] {
+        let sql = d.ok(args).0;
+        assert!(sql.ends_with(";\nGO\n") && sql.matches(";\n").count() == sql.matches(";\nGO\n").count(), "{sql}");
+    }
+    assert!(d.ok(&["ddl", "mssql", "a.txtab", "--data"]).0.contains("values\n(1);\nGO\n"));
+    assert!(!d.ok(&["ddl", "postgres", "a.txtab", "--data"]).0.contains("GO"));
+}
+
+#[test]
+fn ddl_for_oracle_tells_of_empty_texts() {
+    let d = Dir::new();
+    d.write(
+        "a.txtab",
+        "# texttables=1\n# table name=t primary-key=k\n# column name=k type=string(5)\n# column name=a type=string(5) required=1\n# column name=b type=string(5) required=1\n# column name=c type=string(5)\n# column name=n type=int required=1\nk;a;b;c;n\nx;;y;;1\n",
+    );
+    let notes = d.ok(&["ddl", "oracle", "a.txtab", "--data"]).1;
+    assert!(notes.contains("t: a: no nulls allowed, but it has empty texts"), "{notes}");
+    assert_eq!(notes.matches("no nulls allowed").count(), 1, "{notes}");
+    let notes = d.ok(&["ddl", "oracle-23", "a.txtab"]).1;
+    assert_eq!(notes.matches("no nulls allowed").count(), 3, "{notes}");
+    assert!(!d.ok(&["ddl", "postgres", "a.txtab"]).1.contains("no nulls allowed"));
+}
+
+#[test]
 fn mixed_values_are_refused() {
     let d = Dir::new();
     d.sql("a.db", "create table t (a text, b blob); insert into t values (x'01', 'text'), (x'02', null);");

@@ -81,6 +81,8 @@ For SQL Server, Oracle, ClickHouse and DuckDB, `txtab` writes the SQL and their 
 txtab ddl duckdb shop.txtab --data | duckdb shop.duckdb
 ```
 
+The SQL for SQL Server has a `GO` after each statement, for `sqlcmd` and Management Studio. Oracle takes an empty text for a null: `ddl` names the columns where that stops the data from loading.
+
 ## All commands
 
 | Command | What it does |
